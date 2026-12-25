@@ -1,0 +1,11 @@
+{
+  "name": "unsloth-lifecycle",
+  "label": "Unsloth",
+  "description": "Unsloth Studio residency: whether the local backend is up, which model is holding VRAM, and a manual unload so switching providers does not wait for the first turn on the new one.",
+  "icon": "ServerCog",
+  "version": "1.16.4",
+  "api": "plugin_api.py",
+  "tab": {
+    "hidden": true
+  }
+}

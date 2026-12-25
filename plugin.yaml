@@ -1,0 +1,14 @@
+name: unsloth-lifecycle
+version: "1.16.4"
+description: "Keep every Unsloth Studio model in the Hermes picker and start the local Studio API on demand when Unsloth is closed."
+license: "MIT"
+platforms: ["windows", "linux", "macos"]
+# No third-party imports: stdlib only (urllib, subprocess, threading). Declaring any
+# pip dependency here would make every config write trigger an install and would
+# route a purely local, filesystem-and-loopback plugin through the network.
+pip_dependencies: []
+requires_env: []
+provides_hooks:
+  - pre_api_request
+  - transform_api_error_classification
+provides_middleware: []
