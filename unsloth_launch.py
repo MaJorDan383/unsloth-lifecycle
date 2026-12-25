@@ -42,6 +42,10 @@ def launcher_argv(home: Path, port: int) -> list[str] | None:
     if not py.is_file():
         py = home / "unsloth_studio" / "bin" / "python3"
     if not py.is_file():
+        # Last resort: any python* under bin/ (covers python3.12, python3.13, ...)
+        matches = sorted((home / "unsloth_studio" / "bin").glob("python*"))
+        py = matches[0] if matches else py
+    if not py.is_file():
         return None
     bootstrap = (
         "import sys, os; "
