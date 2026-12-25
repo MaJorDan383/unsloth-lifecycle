@@ -37,6 +37,11 @@ def launcher_argv(home: Path, port: int) -> list[str] | None:
     if not py.is_file():
         py = home / "unsloth_studio" / "Scripts" / "python"
     if not py.is_file():
+        # Linux/macOS venvs put the interpreter under bin/, not Scripts/.
+        py = home / "unsloth_studio" / "bin" / "python"
+    if not py.is_file():
+        py = home / "unsloth_studio" / "bin" / "python3"
+    if not py.is_file():
         return None
     bootstrap = (
         "import sys, os; "
