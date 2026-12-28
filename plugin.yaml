@@ -1,5 +1,5 @@
 name: unsloth-lifecycle
-version: "1.16.10"
+version: "1.16.11"
 description: "Keep every Unsloth Studio model in the Hermes picker and start the local Studio API on demand when Unsloth is closed."
 license: "MIT"
 platforms: ["windows", "linux", "macos"]

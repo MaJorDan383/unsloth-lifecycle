@@ -1360,4 +1360,18 @@ def register(ctx) -> None:
                          daemon=True).start()
     except Exception:  # health: allow BLE001
         logger.debug("unsloth-lifecycle: could not start initial sync thread", exc_info=True)
+    # Warm-on-select watcher: config.yaml writes land in the gateway process, so the
+    # watcher must run here (not just in the dashboard plugin_api) for prewarm to fire.
+    try:
+        import importlib.util
+        _api_path = Path(__file__).resolve().parent / "dashboard" / "plugin_api.py"
+        if _api_path.exists():
+            _spec = importlib.util.spec_from_file_location("unsloth_lifecycle_dashboard_api", _api_path)
+            _mod = importlib.util.module_from_spec(_spec)
+            sys.modules[_spec.name] = _mod
+            _spec.loader.exec_module(_mod)
+            if hasattr(_mod, "_start_warm_watcher"):
+                _mod._start_warm_watcher()
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: could not start warm watcher", exc_info=True)
     logger.info("unsloth-lifecycle registered (v%s, py%s)", MODULE_VERSION, sys.version.split()[0])
