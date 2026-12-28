@@ -580,12 +580,22 @@ _BUSY_LOCK = threading.Lock()
 
 def _set_busy(**fields) -> None:
     with _BUSY_LOCK:
+        prev_error = str(_BUSY.get("error") or "")
+        prev_phase = str(_BUSY.get("phase") or "")
         _BUSY.update(fields)
-        failed_target = (str(_BUSY.get("target") or "")
-                         if fields.get("loading") is False and fields.get("phase") == "error"
-                         else "")
+        is_error = fields.get("loading") is False and fields.get("phase") == "error"
+        failed_target = str(_BUSY.get("target") or "") if is_error else ""
+        error_now = str(_BUSY.get("error") or "") if is_error else ""
+        is_done = fields.get("loading") is False and fields.get("phase") == "done"
+        done_target = str(_BUSY.get("target") or "") if is_done else ""
     if failed_target:
         _clear_warm_stamp(failed_target)
+        # The worker runs off the request thread; without this log every refusal/timeout
+        # died into in-memory chip state and gateway.log stopped at "picked -> warming".
+        if error_now and error_now != prev_error:
+            logger.warning("unsloth-lifecycle: load failed for %s: %s", failed_target, error_now)
+    elif done_target and prev_phase != "done":
+        logger.info("unsloth-lifecycle: %s is resident", done_target)
 
 
 def _busy_snapshot() -> dict:
