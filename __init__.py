@@ -73,6 +73,7 @@ PROBE_TIMEOUT_S = 2.5
 START_BACKOFF_S = 120.0
 
 _STATE_LOCK = threading.Lock()
+_RUNTIME_LOCK = threading.Lock()
 _LAST_FAILED_START = 0.0
 _START_IN_FLIGHT = False
 _SYNC_IN_FLIGHT = False
@@ -149,14 +150,22 @@ _OVERRIDE_NAME = "_settings_override.json"
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    """Write JSON so a reader never sees a partial file (temp + os.replace)."""
+    """Write JSON so a reader never sees a partial file (temp + os.replace).
+
+    The temp name includes the process and thread so two writers cannot overwrite each
+    other's staging file between write and replace.
+    """
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(path)
     except Exception:  # health: allow BLE001
         logger.debug("unsloth-lifecycle: could not write %s", path.name, exc_info=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _file_sig(path: Path):
@@ -179,20 +188,21 @@ def _read_override() -> dict:
 
 def _publish_runtime(**fields) -> None:
     """Merge diagnostics into _runtime.json for the chip. Never raises."""
-    try:
-        path = _PLUGIN_DIR / _RUNTIME_NAME
-        current: dict = {}
+    with _RUNTIME_LOCK:
         try:
-            existing = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(existing, dict):
-                current = existing
+            path = _PLUGIN_DIR / _RUNTIME_NAME
+            current: dict = {}
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(existing, dict):
+                    current = existing
+            except Exception:  # health: allow BLE001
+                current = {}
+            current.update(fields)
+            current["updated_at"] = time.time()
+            _atomic_write_json(path, current)
         except Exception:  # health: allow BLE001
-            current = {}
-        current.update(fields)
-        current["updated_at"] = time.time()
-        _atomic_write_json(path, current)
-    except Exception:  # health: allow BLE001
-        logger.debug("unsloth-lifecycle: runtime publish failed", exc_info=True)
+            logger.debug("unsloth-lifecycle: runtime publish failed", exc_info=True)
 
 
 def _config_sig():
@@ -252,23 +262,38 @@ def _read_settings() -> dict:
         cfg = load_config_readonly() or {}
         entry = ((cfg.get("plugins") or {}).get("entries") or {}).get("unsloth-lifecycle") or {}
         user = entry.get("settings") if isinstance(entry, dict) else None
+        explicit_endpoint = False
+        explicit_key = False
         if isinstance(user, dict):
             for key in out:
                 if key in user and user[key] is not None:
                     out[key] = user[key]
+            explicit_endpoint = bool(str(user.get("base_url") or "").strip())
+            explicit_key = bool(str(user.get("key_env") or "").strip())
+            # Keep string tunables trimmed; blank strings mean "unset", never a URL/key name.
+            for key in ("provider", "base_url", "key_env", "studio_home"):
+                out[key] = str(out[key] or "").strip()
+        if not out["provider"]:
+            out["provider"] = DEFAULT_PROVIDER
+        if not out["base_url"]:
+            out["base_url"] = DEFAULT_BASE_URL
+        if not out["key_env"]:
+            out["key_env"] = DEFAULT_KEY_ENV
         # A config edited by hand (or by `hermes config set`) can carry booleans as the
         # strings "true"/"false"/"no"/"0" — exactly the shapes core's own `_discover_flag`
         # tolerates. Coerce here: the call sites test `is not False`, so the string
         # "false" would otherwise be truthy and quietly keep autostart on.
         for flag in ("autostart", "sync_models", "unload_on_switch"):
             out[flag] = _as_bool(out[flag], default=True)
-        # The provider block is the source of truth for the endpoint when the plugin
-        # setting was left default: a user who repointed providers.unsloth should not
-        # have to repoint the plugin too.
+        # The provider block supplies the endpoint when the plugin setting did not name
+        # one: a user who repointed providers.unsloth should not have to repoint the
+        # plugin too. An explicit plugin base_url/key_env stays authoritative.
         prov = (cfg.get("providers") or {}).get(out["provider"]) or {}
         if isinstance(prov, dict):
-            out["base_url"] = str(prov.get("base_url") or out["base_url"])
-            out["key_env"] = str(prov.get("key_env") or out["key_env"])
+            if not explicit_endpoint:
+                out["base_url"] = str(prov.get("base_url") or out["base_url"]).strip()
+            if not explicit_key:
+                out["key_env"] = str(prov.get("key_env") or out["key_env"]).strip()
     except Exception:  # health: allow BLE001 -- settings must never break a hook
         logger.debug("unsloth-lifecycle: settings read failed; using defaults", exc_info=True)
     return out
@@ -287,6 +312,18 @@ def _as_bool(value: object, *, default: bool) -> bool:
         if text in {"true", "yes", "1", "on", "enabled"}:
             return True
     return default
+
+
+def _env_value(text: str, key_env: str) -> str:
+    """Value of *key_env* in a .env body, accepting an optional ``export`` prefix."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        name, sep, value = line.partition("=")
+        if sep and name.strip() == key_env:
+            return value.strip().strip('"').strip("'")
+    return ""
 
 
 def _api_key(key_env: str) -> str:
@@ -312,11 +349,8 @@ def _api_key(key_env: str) -> str:
             return cached[1]
         found = ""
         if env_path.is_file():
-            for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if line.startswith(f"{key_env}="):
-                    found = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    break
+            found = _env_value(
+                env_path.read_text(encoding="utf-8", errors="replace"), key_env)
         _API_KEY_CACHE[key_env] = (sig, found)
         return found
     except Exception:  # health: allow BLE001
@@ -364,7 +398,11 @@ def _live_model_ids(base_url: str, key: str, timeout: float) -> list[str] | None
         return None
     try:
         data = json.loads(body.decode("utf-8", errors="replace"))
-        ids = [m["id"] for m in data.get("data") or [] if isinstance(m, dict) and m.get("id")]
+        ids = [
+            m["id"].strip()
+            for m in data.get("data") or []
+            if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()
+        ]
         return ids or None
     except Exception:  # health: allow BLE001
         logger.debug("unsloth-lifecycle: catalog parse failed", exc_info=True)
@@ -500,8 +538,9 @@ def _host_port(base_url: str, *, want_root: bool = False):
         return ("127.0.0.1", 8888, "http://127.0.0.1:8888") if want_root else ("127.0.0.1", 8888)
 
     if not want_root:
-        # The spawn and the socket probe both need a concrete port.
-        return host, explicit or 8888
+        # The spawn and the socket probe both need a concrete port. Mirror ``_api_root``:
+        # an https URL with no explicit port talks to 443, not the local 8888 default.
+        return host, explicit or (443 if scheme == "https" else 8888)
 
     default_port = {"http": 80, "https": 443}.get(scheme, 8888)
     port = explicit or default_port
@@ -628,8 +667,13 @@ def _spawn_server(home: Path, base_url: str) -> bool:
     What it *does* need is `_hidden_popen_kwargs()`: see there for why detaching would
     reintroduce the console pop-up.
     """
+    global _LAST_START_ERROR, _LAST_START_AT
     argv = _launcher_argv(home, _port_of(base_url))
     if not argv:
+        _LAST_START_ERROR = f"no managed Unsloth Studio install found under {home}"[:300]
+        _LAST_START_AT = time.monotonic()
+        _publish_runtime(server_up=False, last_start_error=_LAST_START_ERROR,
+                         last_start_at=time.time())
         logger.warning("unsloth-lifecycle: no managed interpreter under %s", home)
         return False
 
@@ -649,7 +693,6 @@ def _spawn_server(home: Path, base_url: str) -> bool:
         _publish_runtime(last_spawn_at=time.time(), server_up=True, last_start_error="")
         return True
     except Exception as exc:  # health: allow BLE001
-        global _LAST_START_ERROR, _LAST_START_AT
         _LAST_START_ERROR = f"{type(exc).__name__}: {exc}"[:300]
         _LAST_START_AT = time.monotonic()
         _publish_runtime(server_up=False, last_start_error=_LAST_START_ERROR,
@@ -673,9 +716,13 @@ def _ensure_running(base_url: str, key: str) -> bool:
     global _LAST_START_ERROR, _LAST_START_AT
 
     if _health_ok(base_url, key, PROBE_TIMEOUT_S):
-        # Clear the negative cache: the endpoint is healthy again, so a future outage
-        # should get a full wait rather than being skipped by a stale backoff.
+        # Clear the negative cache and any stale start error: the endpoint is healthy now,
+        # so a future outage should get a full wait and diagnostics should not blame an
+        # earlier attempt that eventually succeeded.
         _BOUND_UNHEALTHY_UNTIL = 0.0
+        _LAST_START_ERROR = ""
+        with _STATE_LOCK:
+            _LAST_FAILED_START = 0.0
         return True
 
     host, port = _host_port(base_url)
@@ -694,6 +741,7 @@ def _ensure_running(base_url: str, key: str) -> bool:
         while time.monotonic() < deadline:
             if _health_ok(base_url, key, PROBE_TIMEOUT_S):
                 _BOUND_UNHEALTHY_UNTIL = 0.0
+                _LAST_START_ERROR = ""
                 logger.info("unsloth-lifecycle: Unsloth Studio finished starting on %s", base_url)
                 return True
             time.sleep(0.5)
@@ -724,34 +772,55 @@ def _ensure_running(base_url: str, key: str) -> bool:
 
     if starting:
         try:
-            if not _spawn_server(home, base_url):
+            spawned = _spawn_server(home, base_url)
+        except Exception:  # health: allow BLE001
+            logger.warning("unsloth-lifecycle: start failed unexpectedly", exc_info=True)
+            spawned = False
+        if not spawned:
+            with _STATE_LOCK:
+                _LAST_FAILED_START = time.monotonic()
+                _START_IN_FLIGHT = False
+            return False
+
+    # Keep _START_IN_FLIGHT set through the health wait: _spawn_server only launches the
+    # process and returns before it binds the port. Clearing the flag there left a window
+    # where another turn saw a closed port and spawned a duplicate Studio instance.
+    try:
+        deadline = time.monotonic() + HEALTH_DEADLINE_S
+        while True:
+            # Check health before the deadline test, including once after it passes: a
+            # server that becomes healthy at the last moment must not be reported failed
+            # (or overwrite a successful start another waiter already saw).
+            if _health_ok(base_url, key, PROBE_TIMEOUT_S):
                 with _STATE_LOCK:
-                    _LAST_FAILED_START = time.monotonic()
-                return False
-        finally:
+                    _LAST_FAILED_START = 0.0   # a success clears any earlier failure
+                _LAST_START_ERROR = ""
+                _publish_runtime(server_up=True, last_start_error="")
+                logger.info("unsloth-lifecycle: Unsloth Studio is up on %s", base_url)
+                return True
+            if time.monotonic() >= deadline:
+                break
+            with _STATE_LOCK:
+                recent_failure = bool(
+                    _LAST_FAILED_START
+                    and (time.monotonic() - _LAST_FAILED_START) < START_BACKOFF_S)
+            if recent_failure and not starting:
+                return False   # the thread that owns the spawn failed; don't wait it out
+            time.sleep(0.5)
+
+        with _STATE_LOCK:
+            _LAST_FAILED_START = time.monotonic()
+        _LAST_START_ERROR = f"started, but /api/health did not answer within {HEALTH_DEADLINE_S:.0f}s"
+        _LAST_START_AT = time.monotonic()
+        _publish_runtime(server_up=False, last_start_error=_LAST_START_ERROR,
+                         last_start_at=time.time())
+        logger.warning("unsloth-lifecycle: Unsloth did not answer on %s within %ss",
+                       base_url, HEALTH_DEADLINE_S)
+        return False
+    finally:
+        if starting:
             with _STATE_LOCK:
                 _START_IN_FLIGHT = False
-
-    deadline = time.monotonic() + HEALTH_DEADLINE_S
-    while time.monotonic() < deadline:
-        if _health_ok(base_url, key, PROBE_TIMEOUT_S):
-            with _STATE_LOCK:
-                _LAST_FAILED_START = 0.0   # a success clears any earlier failure
-            _LAST_START_ERROR = ""
-            _publish_runtime(server_up=True, last_start_error="")
-            logger.info("unsloth-lifecycle: Unsloth Studio is up on %s", base_url)
-            return True
-        time.sleep(0.5)
-
-    with _STATE_LOCK:
-        _LAST_FAILED_START = time.monotonic()
-    _LAST_START_ERROR = f"started, but /api/health did not answer within {HEALTH_DEADLINE_S:.0f}s"
-    _LAST_START_AT = time.monotonic()
-    _publish_runtime(server_up=False, last_start_error=_LAST_START_ERROR,
-                     last_start_at=time.time())
-    logger.warning("unsloth-lifecycle: Unsloth did not answer on %s within %ss",
-                   base_url, HEALTH_DEADLINE_S)
-    return False
 
 
 # ─────────────────────────── model sync ───────────────────────────
@@ -839,14 +908,16 @@ def _sync_models(base_url: str, key: str, provider: str,
             if mid == selected:
                 logger.warning(
                     "unsloth-lifecycle: the provider default %r is no longer served by "
-                    "Unsloth (deleted?); removing it from models:. Set a new default with "
-                    "`hermes config set providers.unsloth.model <id>`", mid)
+                    "Unsloth (deleted?); removing it from models: and clearing "
+                    "providers.%s.model", mid, provider)
             else:
                 logger.info("unsloth-lifecycle: dropping %r — no longer served by Unsloth", mid)
 
         # Order: keep the existing order for survivors, then append new arrivals.
         survivors = [mid for mid in declared if mid in set(ordered)]
-        ordered = survivors + [mid for mid in ordered if mid not in set(declared)]
+        ordered = list(dict.fromkeys(
+            survivors + [mid for mid in ordered if mid not in set(declared)]
+        ))
         # Hermes's picker must not offer a model that cannot answer a chat completion. Same
         # shared filter as the chip's Load menu: Studio mislabels these (embeddinggemma and
         # SenseVoice both report task=text-generation) and omits the audio ones entirely.
@@ -866,11 +937,19 @@ def _sync_models(base_url: str, key: str, provider: str,
                 logger.info("unsloth-lifecycle: discover_models=false for providers.%s "
                             "(the declared list is the curated one)", provider)
         ordered = kept
+        # The picker unions ``providers.<slug>.model`` into its model list independently of
+        # ``models:``, so pruning the map alone still leaves a deleted model advertised
+        # (and a stale pin alone keeps the picker out of sync). A pin that is not in the
+        # chat-servable list is stale and must be cleared even when ``models:`` is already
+        # in sync -- otherwise the no-op check below returns before touching it.
+        pin = str(prov.get("model") or "").strip()
+        pin_stale = bool(pin) and pin not in set(ordered)
 
-        # A no-op sync must not touch config.yaml. Comparing sets is enough: ``ordered``
-        # already excludes the stale and non-chat ids, so a drop shows up as an inequality
-        # here — an extra ``and not stale`` term would be dead logic.
-        if set(before) == set(ordered) and prov.get("models_discovered") is True:
+        # A no-op sync must not touch config.yaml. Compare the ordered lists, not sets:
+        # duplicate ids in a hand-edited ``models:`` list would otherwise compare equal to
+        # the de-duplicated target and never get cleaned up.
+        if (before == ordered and prov.get("models_discovered") is True
+                and not pin_stale):
             return 0  # already in sync: never churn config.yaml
 
         prov["models"] = {
@@ -878,6 +957,11 @@ def _sync_models(base_url: str, key: str, provider: str,
             for mid in ordered
         }
         prov["models_discovered"] = True
+        if pin_stale:
+            prov.pop("model", None)
+            logger.warning(
+                "unsloth-lifecycle: cleared stale provider default %r from "
+                "providers.%s.model", pin, provider)
         cfg.setdefault("providers", {})[provider] = prov
         save_config(cfg)
         logger.info("unsloth-lifecycle: synced %d model(s) into providers.%s",
@@ -913,7 +997,11 @@ def _provider_matches(provider: str | None, base_url: str | None, target: str, t
         host_a, host_b = a.hostname.lower(), b.hostname.lower()
         same_host = (host_a == host_b
                      or (host_a in _LOOPBACK_HOSTS and host_b in _LOOPBACK_HOSTS))
-        return same_host and a.port == b.port
+        # An omitted port means the scheme's default; compare the effective ports so
+        # https://host/v1 and https://host:443/v1 are recognized as the same endpoint.
+        port_a = a.port or (443 if (a.scheme or "").lower() == "https" else 80)
+        port_b = b.port or (443 if (b.scheme or "").lower() == "https" else 80)
+        return same_host and port_a == port_b
     except Exception:  # health: allow BLE001
         return False
 
@@ -936,7 +1024,12 @@ def _unload_loaded_model(base_url: str, key: str) -> int:
         data = json.loads(body.decode("utf-8", errors="replace"))
     except Exception:  # health: allow BLE001
         return 0
-    loaded = [m for m in (data.get("loaded") or []) if isinstance(m, str) and m.strip()]
+    if not isinstance(data, dict):
+        return 0
+    raw_loaded = data.get("loaded")
+    if not isinstance(raw_loaded, list):
+        raw_loaded = []
+    loaded = [m for m in raw_loaded if isinstance(m, str) and m.strip()]
     if not loaded:
         # ``loaded`` is authoritative; ``active_model`` is only a fallback for a build
         # that reports it alone. Using the UNION made an already-gone active id fail an
@@ -957,13 +1050,67 @@ def _unload_loaded_model(base_url: str, key: str) -> int:
             req.add_header("Authorization", f"Bearer {key}")
         try:
             with urllib.request.urlopen(req, timeout=UNLOAD_TIMEOUT_S) as resp:
-                if resp.status == 200:
+                if 200 <= resp.status < 300:
                     freed += 1
                     logger.info("unsloth-lifecycle: unloaded %r after provider switch", mid)
                     _publish_runtime(model="", last_unload_at=time.time())
+        except urllib.error.HTTPError as exc:  # health: allow BLE001 — never let cleanup break anything
+            try:
+                exc.close()
+            except Exception:  # health: allow BLE001
+                pass
+            logger.debug("unsloth-lifecycle: unload of %r failed", mid, exc_info=True)
         except Exception:  # health: allow BLE001 — never let cleanup break anything
             logger.debug("unsloth-lifecycle: unload of %r failed", mid, exc_info=True)
     return freed
+
+
+def _disable_studio_auto_switch(base_url: str, key: str) -> bool:
+    """Keep Studio's OpenAI API from loading a model just because a request names it.
+
+    Studio's **Model auto-switch** (``openai_api_auto_switch_model``) reloads a model that
+    is still selected in a session whenever that session sends a prompt, even after the
+    plugin explicitly unloaded it. The plugin already loads on an active pick, so this
+    setting has to stay off for the unload to stick — including when the model is still
+    selected in another session. Returns whether the setting is off; never raises.
+
+    The setting is written through Studio's own settings route, not its database, so the
+    running backend invalidates its cache immediately.
+    """
+    root = _api_root(base_url)
+    url = f"{root}/api/settings/openai-auto-switch"
+    try:
+        status, body = _get(url, key, PROBE_TIMEOUT_S)
+        if status != 200 or not body:
+            return False
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except Exception:  # health: allow BLE001
+            return False
+        if isinstance(data, dict) and data.get("enabled") is False:
+            return True
+        payload = json.dumps({"enabled": False}).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=payload, method="PUT",
+            headers={"Content-Type": "application/json", "Accept": "application/json"})
+        if key:
+            req.add_header("Authorization", f"Bearer {key}")
+        try:
+            with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT_S) as resp:
+                ok = 200 <= getattr(resp, "status", 0) < 300
+        except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:  # health: allow BLE001
+                pass
+            return False
+        if ok:
+            logger.info("unsloth-lifecycle: turned off Studio model auto-switch "
+                        "(a request must not reload an unloaded model)")
+        return ok
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: could not turn off Studio auto-switch", exc_info=True)
+        return False
 
 
 def _schedule_unload(base_url: str, key: str) -> None:
@@ -1028,7 +1175,8 @@ def _mentions_endpoint(text: str, root: str) -> bool:
 
         parsed = urlparse(root)
         host = (parsed.hostname or "").lower()
-        port = str(parsed.port or "")
+        scheme = (parsed.scheme or "http").lower()
+        port = str(parsed.port or (443 if scheme == "https" else 80))
     except Exception:  # health: allow BLE001
         return False
     low = text.lower()
@@ -1133,6 +1281,10 @@ def on_pre_api_request(**kwargs) -> None:
         if settings.get("autostart") is not False:
             if not _ensure_running(base_url, key):
                 return  # the turn will fail with a connection error; nothing more to add
+        # Studio's Model auto-switch would otherwise reload a model that is still selected
+        # in another session as soon as that session sends a prompt — even after the model
+        # was explicitly unloaded. Only an active selection may load it.
+        _disable_studio_auto_switch(base_url, key)
 
         if settings.get("sync_models") is not False:
             # OFF the turn path on purpose. A cold ``/v1/models`` measured 43s here (5s warm,
@@ -1190,6 +1342,9 @@ def _background_initial_sync() -> None:
         # Load-time: do NOT start the server (that is what the hook is for — starting on a
         # plain Hermes boot would grab VRAM for a provider the user may never select).
         if _health_ok(base_url, key, PROBE_TIMEOUT_S):
+            # The plugin owns model loading now (warm on active selection only), so turn
+            # off Studio's request-driven auto-switch before any prompt can arrive.
+            _disable_studio_auto_switch(base_url, key)
             _schedule_background_sync(base_url, key, str(settings.get("provider") or DEFAULT_PROVIDER))
     except Exception:  # health: allow BLE001
         logger.debug("unsloth-lifecycle: initial sync failed", exc_info=True)

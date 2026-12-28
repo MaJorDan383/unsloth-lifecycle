@@ -74,6 +74,7 @@ except ModuleNotFoundError:
 
 ul = _load("ul_reg", PLUGIN / "__init__.py")
 api = _load("ul_reg_api", PLUGIN / "dashboard" / "plugin_api.py")
+_real_variants = api._variants
 
 TARGET = "http://127.0.0.1:8888"
 TARGET_V1 = TARGET + "/v1"
@@ -116,6 +117,9 @@ check("trailing slash tolerated", ul._api_root("http://127.0.0.1:8888/v1/") == T
 check("keeps a path prefix", ul._api_root("http://host:8888/proxy/v1") == "http://host:8888/proxy")
 check("dashboard half agrees",
       api._api_root("http://127.0.0.1:8888/v1") == ul._api_root("http://127.0.0.1:8888/v1"))
+check("dashboard tolerates a scheme-less base_url",
+      api._api_root("127.0.0.1:8888/v1") == TARGET
+      and ul._api_root("127.0.0.1:8888/v1") == TARGET)
 
 check("root keeps the scheme default port",
       ul._host_port("https://gw.example.com/studio/v1", want_root=True)[2]
@@ -782,6 +786,40 @@ try:
     kept = list(fake_cfg["providers"]["unsloth"]["models"])
     check("a deleted pinned default is pruned", "gone/model-GGUF" not in kept, str(kept))
     check("the served model survives the rewrite", "live/ok-GGUF" in kept, str(kept))
+    # The picker unions providers.unsloth.model into its list independently of
+    # ``models:``, so pruning the map alone left the deleted default advertised.
+    check("a stale pinned default is cleared from providers.unsloth.model",
+          not fake_cfg["providers"]["unsloth"].get("model"),
+          str(fake_cfg["providers"]["unsloth"].get("model")))
+
+    # The live case: ``models:`` was already pruned, so the models set is a no-op
+    # and the old code returned before ever touching the stale default.
+    writes = []
+    fake3 = {"providers": {"unsloth": {
+        "model": "gone/model-GGUF",
+        "models_discovered": True,
+        "models": {"live/ok-GGUF": {}},
+    }}}
+    _cm.load_config = lambda: fake3
+    _cm.save_config = lambda cfg, **k: writes.append(1)
+    ul._live_model_ids = lambda *a, **k: ["live/ok-GGUF"]
+    ul._sync_models("http://127.0.0.1:8888/v1", "", "unsloth")
+    check("a stale default alone forces a rewrite", len(writes) == 1, str(writes))
+    check("stale default cleared even when models: already pruned",
+          not fake3["providers"]["unsloth"].get("model"),
+          str(fake3["providers"]["unsloth"].get("model")))
+
+    # A live default must be left alone, and a fully-synced config must not churn.
+    writes.clear()
+    fake4 = {"providers": {"unsloth": {
+        "model": "live/ok-GGUF",
+        "models_discovered": True,
+        "models": {"live/ok-GGUF": {}},
+    }}}
+    _cm.load_config = lambda: fake4
+    ul._sync_models("http://127.0.0.1:8888/v1", "", "unsloth")
+    check("a live default is preserved", fake4["providers"]["unsloth"].get("model") == "live/ok-GGUF")
+    check("an in-sync config is not rewritten", len(writes) == 0, str(writes))
 
     # The provider list Hermes offers must be chat-only too, not just the chip's menu.
     fake2 = {"providers": {"unsloth": {
@@ -1061,6 +1099,273 @@ finally:
     api._json = _j6
     if _probe.exists():
         _probe.unlink()
+
+print("\n== audit fixes ==\n")
+check("dashboard env reader accepts export and quotes",
+      api._env_value('export KEY="value"\n', "KEY") == "value")
+check("agent env reader accepts quoted value",
+      ul._env_value("KEY='value'\n", "KEY") == "value")
+check("env reader ignores a different key",
+      api._env_value("OTHER=1\nKEY=value\n", "KEY") == "value")
+check("dashboard matches an implicit https port",
+      api._provider_matches_config("custom", "https://gw.example/v1", "unsloth",
+                                   "https://gw.example:443/v1"))
+check("agent matches an implicit https port",
+      ul._provider_matches("custom", "https://gw.example/v1", "unsloth",
+                           "https://gw.example:443/v1"))
+check("https and http default ports are not conflated",
+      not api._provider_matches_config("custom", "https://gw.example/v1", "unsloth",
+                                       "http://gw.example/v1"))
+check("transport message host plus implicit https port classifies",
+      ul._mentions_endpoint("host='gw.example', port=443", "https://gw.example/v1"))
+check("dashboard helper resolves the https default port",
+      api._root_port("https://gw.example/v1") == 443)
+check("agent spawn port follows the https default too",
+      ul._host_port("https://gw.example/v1")[1] == 443)
+_sv_home = api._studio_home
+try:
+    api._studio_home = lambda: None
+    check("saved variants with no Studio home is a dict",
+          api._saved_variants("r") == {})
+finally:
+    api._studio_home = _sv_home
+_jv = api._json
+_vc = dict(api._VARIANTS_CACHE)
+_vcalls = []
+try:
+    api._VARIANTS_CACHE.clear()
+    api._json = lambda url, key, timeout=30.0: (_vcalls.append(url) or None)
+    check("a null variant response is not cached",
+          _real_variants("http://x", "", "r") == []
+          and _real_variants("http://x", "", "r") == []
+          and len(_vcalls) == 2)
+    _vcalls.clear()
+    api._json = lambda url, key, timeout=30.0: {"variants": [{"quant": "Q4_K"}]}
+    check("a real variant answer is cached per root",
+          _real_variants("http://a", "", "r") == [{"quant": "Q4_K"}]
+          and _real_variants("http://a", "", "r") == [{"quant": "Q4_K"}]
+          and len(_vcalls) == 0)
+finally:
+    api._json = _jv
+    api._VARIANTS_CACHE.clear()
+    api._VARIANTS_CACHE.update(_vc)
+
+# The dashboard must read the same providers.<slug> row the agent half manages, not a
+# hard-coded "unsloth" block.
+import importlib as _importlib
+_hccfg = _importlib.import_module("hermes_cli.config")
+_load_orig = _hccfg.load_config_readonly
+_sc, _sa = api._SETTINGS_CACHE, api._SETTINGS_AT
+_pc, _pa = api._PROVIDER_CACHE, api._PROVIDER_AT
+_ps = api._PROVIDER_SLUG
+try:
+    _hccfg.load_config_readonly = lambda: {
+        "plugins": {"entries": {"unsloth-lifecycle": {"settings": {"provider": "myunsloth"}}}},
+        "providers": {"myunsloth": {"model": "m-GGUF", "models": {"m-GGUF": {}}}},
+    }
+    api._SETTINGS_CACHE, api._SETTINGS_AT = None, 0.0
+    api._PROVIDER_CACHE, api._PROVIDER_AT = None, 0.0
+    check("dashboard reads the configured provider slug",
+          api._unsloth_provider().get("model") == "m-GGUF")
+finally:
+    _hccfg.load_config_readonly = _load_orig
+    api._SETTINGS_CACHE, api._SETTINGS_AT = _sc, _sa
+    api._PROVIDER_CACHE, api._PROVIDER_AT = _pc, _pa
+    api._PROVIDER_SLUG = _ps
+
+print("\n== audit fixes: explicit endpoint, endpoint caches, malformed replies ==\n")
+
+# A plugin-level base_url/key_env used to be overwritten by providers.<slug> on every read,
+# so configuring the plugin for an alternate Studio was silently ignored. The provider row
+# is only a fallback for an unset plugin setting.
+_cfg_orig = _hccfg.load_config_readonly
+_ul_sc = ul._SETTINGS_CACHE
+_sc, _sa = api._SETTINGS_CACHE, api._SETTINGS_AT
+_fake_cfg = {}
+try:
+    _hccfg.load_config_readonly = lambda: _fake_cfg
+    _fake_cfg = {
+        "plugins": {"entries": {"unsloth-lifecycle": {"settings": {
+            "provider": "unsloth",
+            "base_url": "http://explicit.example:9999/v1",
+            "key_env": "EXPLICIT_KEY",
+        }}}},
+        "providers": {"unsloth": {
+            "base_url": "http://provider.example:8888/v1", "key_env": "PROVIDER_KEY",
+        }},
+    }
+    _us = ul._read_settings()
+    api._SETTINGS_CACHE, api._SETTINGS_AT = None, 0.0
+    _ds = api._settings()
+    _ws = api._warm_selection(_fake_cfg)[2]
+    check("explicit plugin endpoint is not overwritten by the provider row",
+          _us["base_url"] == "http://explicit.example:9999/v1"
+          and _ds["base_url"] == "http://explicit.example:9999/v1"
+          and _ws["base_url"] == "http://explicit.example:9999/v1",
+          str((_us["base_url"], _ds["base_url"], _ws["base_url"])))
+    check("explicit plugin key_env is not overwritten by the provider row",
+          _us["key_env"] == "EXPLICIT_KEY" and _ds["key_env"] == "EXPLICIT_KEY"
+          and _ws["key_env"] == "EXPLICIT_KEY",
+          str((_us["key_env"], _ds["key_env"], _ws["key_env"])))
+    _fake_cfg = {
+        "plugins": {"entries": {"unsloth-lifecycle": {"settings": {"provider": "unsloth"}}}},
+        "providers": {"unsloth": {
+            "base_url": "http://provider.example:8888/v1", "key_env": "PROVIDER_KEY",
+        }},
+    }
+    _us = ul._read_settings()
+    api._SETTINGS_CACHE, api._SETTINGS_AT = None, 0.0
+    _ds = api._settings()
+    _ws = api._warm_selection(_fake_cfg)[2]
+    check("provider row supplies the endpoint when plugin leaves it unset",
+          _ds["base_url"] == _us["base_url"] == _ws["base_url"]
+          == "http://provider.example:8888/v1",
+          str((_us["base_url"], _ds["base_url"], _ws["base_url"])))
+finally:
+    _hccfg.load_config_readonly = _cfg_orig
+    ul._SETTINGS_CACHE = _ul_sc
+    api._SETTINGS_CACHE, api._SETTINGS_AT = _sc, _sa
+
+# Studio's inventory cache was global, so changing the configured endpoint kept serving
+# the old endpoint's models for up to five minutes.
+_ios = (api._INVENTORY_CACHE, api._INVENTORY_AT, api._INVENTORY_ROOT)
+_ijson = api._json
+try:
+    api._INVENTORY_CACHE, api._INVENTORY_AT, api._INVENTORY_ROOT = [], 0.0, ""
+    _icalls = []
+
+    def _inv_json(url, *a, **k):
+        _icalls.append(url)
+        return {"models": [{"id": "one"}]} if "/one/" in url else {"models": [{"id": "two"}]}
+
+    api._json = _inv_json
+    check("inventory cache is keyed by endpoint",
+          api._inventory("http://one", "") == [{"id": "one"}]
+          and api._inventory("http://two", "") == [{"id": "two"}]
+          and len(_icalls) == 2,
+          f"{_icalls}")
+finally:
+    api._json = _ijson
+    api._INVENTORY_CACHE, api._INVENTORY_AT, api._INVENTORY_ROOT = _ios
+
+# A malformed Studio reply (string instead of list/dict) must not explode a poll or turn
+# "abc" into the three loaded models "a", "b", "c".
+_ijson = api._json
+try:
+    api._json = lambda *a, **k: {"loaded": "abc", "loading": "xy"}
+    check("a string loaded/loading field is ignored",
+          api._inference_state("http://x", "") == ([], []),
+          str(api._inference_state("http://x", "")))
+    api._json = lambda *a, **k: []
+    _dl = api._download_state("http://x", "", "m", "a/b")
+    check("a list download reply does not crash the state reader",
+          isinstance(_dl, dict) and _dl.get("bytes") == 0 and _dl.get("state") == "",
+          str(_dl))
+finally:
+    api._json = _ijson
+
+# A healthy endpoint clears the stale start error that a previous failed attempt left
+# behind, instead of reporting that old error on a later unrelated transport failure.
+_oh = ul._health_ok
+_old_err, _old_fail = ul._LAST_START_ERROR, ul._LAST_FAILED_START
+try:
+    ul._health_ok = lambda *a, **k: True
+    ul._LAST_START_ERROR = "ImportError: stale"
+    with ul._STATE_LOCK:
+        ul._LAST_FAILED_START = ul.time.monotonic()
+    check("healthy endpoint clears stale start error",
+          ul._ensure_running(TARGET_V1, "k") is True
+          and ul._LAST_START_ERROR == "" and ul._LAST_FAILED_START == 0.0,
+          repr(ul._LAST_START_ERROR))
+finally:
+    ul._health_ok = _oh
+    ul._LAST_START_ERROR, ul._LAST_FAILED_START = _old_err, _old_fail
+
+print("\n== an unloaded model is never reloaded by a request ==\n")
+# Studio's OpenAI Model auto-switch reloads a selected model on the next prompt even after
+# an explicit unload. The plugin loads only on an active selection, so it turns that
+# setting off before every Unsloth request (and once at startup when Studio is already up).
+_saved_ul_open = ul.urllib.request.urlopen
+_calls = []
+_payloads = []
+
+
+class _FakeResp:
+    def __init__(self, body):
+        self.status = 200
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self._body
+
+
+def _fake_open(req, timeout=None):
+    _calls.append((req.get_method(), req.full_url,
+                   req.get_header("Authorization")))
+    if req.get_method() == "PUT":
+        _payloads.append(req.data)
+        return _FakeResp(b'{"enabled": false}')
+    return _FakeResp(b'{"enabled": true, "auto_unload_idle_seconds": 900}')
+
+
+ul.urllib.request.urlopen = _fake_open
+try:
+    ok = ul._disable_studio_auto_switch(TARGET_V1, "token-x")
+    check("auto-switch is turned off through Studio's settings route",
+          ok is True and len(_calls) == 2
+          and _calls[0][1] == TARGET + "/api/settings/openai-auto-switch"
+          and _calls[1][0] == "PUT"
+          and json.loads(_payloads[0].decode()) == {"enabled": False},
+          str(_calls)[:160])
+    check("auto-switch request carries the Studio bearer key",
+          _calls[0][2] == "Bearer token-x" and _calls[1][2] == "Bearer token-x",
+          str([c[2] for c in _calls]))
+    _calls.clear()
+    _payloads.clear()
+    ul.urllib.request.urlopen = lambda req, timeout=None: (
+        _calls.append((req.get_method(), req.full_url,
+                       req.get_header("Authorization"))),
+        _FakeResp(b'{"enabled": false}'))[1]
+    check("already-off auto-switch is not rewritten",
+          ul._disable_studio_auto_switch(TARGET_V1, "token-x") is True
+          and len(_calls) == 1 and _calls[0][0] == "GET", str(_calls))
+    ul.urllib.request.urlopen = lambda req, timeout=None: (_ for _ in ()).throw(
+        ConnectionRefusedError(10061, "refused"))
+    check("a closed Studio does not break the turn hook",
+          ul._disable_studio_auto_switch(TARGET_V1, "token-x") is False)
+finally:
+    ul.urllib.request.urlopen = _saved_ul_open
+
+# The Unsloth turn path must call it, once per request (not on retries).
+_orig_ensure = ul._ensure_running
+_orig_disable = ul._disable_studio_auto_switch
+_orig_sync = ul._schedule_background_sync
+_hook_disables = []
+try:
+    ul._ensure_running = lambda *a, **k: True
+    ul._disable_studio_auto_switch = lambda *a, **k: (_hook_disables.append(a), True)[1]
+    ul._schedule_background_sync = lambda *a, **k: None
+    ul.on_pre_api_request(provider="unsloth", base_url=TARGET_V1,
+                          turn_id="t-auto", session_id="s-auto", retry_count=0)
+    check("an Unsloth request turns auto-switch off",
+          len(_hook_disables) == 1, str(len(_hook_disables)))
+    ul.on_pre_api_request(provider="unsloth", base_url=TARGET_V1,
+                          turn_id="t-auto", session_id="s-auto", retry_count=1)
+    check("an Unsloth retry does not re-check auto-switch",
+          len(_hook_disables) == 1, str(len(_hook_disables)))
+finally:
+    ul._ensure_running = _orig_ensure
+    ul._disable_studio_auto_switch = _orig_disable
+    ul._schedule_background_sync = _orig_sync
+    ul._TURN_SAW_UNSLOTH.clear()
+    ul._UNLOADED_TURNS.clear()
+    ul._SESSIONS_USING_UNSLOTH.clear()
 
 print()
 if fails:

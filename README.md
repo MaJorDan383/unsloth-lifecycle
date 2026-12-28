@@ -57,8 +57,8 @@ All optional, under `plugins.entries.unsloth-lifecycle.settings`:
 | Key | Default | Meaning |
 |---|---|---|
 | `provider` | `unsloth` | The `providers.<slug>` block to manage |
-| `base_url` | from that block | Studio endpoint (control routes are derived from its root) |
-| `key_env` | from that block | Env var holding the Studio API key |
+| `base_url` | unset: from that block | Studio endpoint (control routes are derived from its root); setting it here overrides `providers.<slug>.base_url` |
+| `key_env` | unset: from that block | Env var holding the Studio API key; setting it here overrides `providers.<slug>.key_env` |
 | `autostart` | `true` | Start the server on demand |
 | `sync_models` | `true` | Keep `models:` in sync with the served catalog |
 | `unload_on_switch` | `true` | Unload the Studio model when a turn runs on another provider |
@@ -72,9 +72,10 @@ The desktop half adds one chip to `statusBar.right` — `Unsloth <model>`, `Unsl
 - **Models** — every chat model available: the declared catalogue first
   (`providers.unsloth.models`), then Studio's own local inventory (`/api/models/local`,
   cached 5 min) with the same chat-only filter. Each row carries the action for that model:
-  a non-resident row is **Load** (starts Studio headlessly with `--api-only` if needed,
-  loads that id, and shows `Load (downloads)` when its weights are not on disk so the route
-  fetches them first); the loaded model's row is **Unload** (`POST /unload`, frees VRAM now,
+  a non-resident row is **Load** (starts Studio headlessly with `--api-only` if needed, loads
+  that id; when the route refuses because its weights are not on disk, the row changes to
+  `Load (downloads)` and a second click fetches them first); the loaded model's row is
+  **Unload** (`POST /unload`, frees VRAM now,
   whoever owns the backend). The working row spins and a phase line reports progress
   (`Starting Unsloth…`, `Downloading x / y GB`, `Loading <model>…`). There is no
   separate Load/Unload control anywhere else in the menu.
@@ -170,10 +171,16 @@ sync prunes against the live catalog, so `/status` is ~78 ms with two HTTP calls
 
 ## A started backend is not a serving one
 
-Studio answers `/v1/chat/completions` with **404 while no model is resident**, and it does
-not auto-load on request. So a backend this plugin starts on its own will 404 every turn
-until a model is loaded — and because Hermes falls back down the provider chain, the turn
-still *succeeds*, just not locally. That is silent and expensive, so:
+Studio answers `/v1/chat/completions` with **404 while no model is resident**. Its
+**Model auto-switch** setting (`openai_api_auto_switch_model`) reloads a model on any
+request — including a model still selected in another session after an explicit unload —
+and is coupled to Studio's idle unload. The plugin therefore keeps that setting **off**
+through Studio's own settings route (once when it sees a healthy Studio, and before every
+Unsloth request): only an active model selection may load a model, and an unloaded model
+stays unloaded even when another session sends a prompt. So a backend this plugin starts
+on its own will 404 every turn until a model is actively loaded — and because Hermes
+falls back down the provider chain, the turn still *succeeds*, just not locally. That is
+silent and expensive, so:
 
 - the menu's model list comes from `providers.unsloth.models`, **not** from a running
   Studio: it works with the app closed. Studio's `/api/models/local` is consulted only to
@@ -293,7 +300,9 @@ custom`) is the only proof the local server answered.
   The spawn strips `PYTHONPATH`/`PYTHONHOME`/`VIRTUAL_ENV`/conda vars.
 - **`base_url` has a `/v1` suffix.** Control routes (`/api/health`) hang off the
   root; naive concatenation yields `/v1/api/health`, which 404s and reads as
-  "server down" forever.
+  "server down" forever. A scheme-less endpoint (`127.0.0.1:8888/v1`) is also
+  normalised to `http://` identically by both halves; an explicit plugin `base_url`
+  wins over `providers.<slug>.base_url`, which is only the fallback when unset.
 - **Studio silently falls back to another port.** `studio --api-only` runs with
   `abort_if_own_studio=False`, so a spawn onto an occupied port does not abort — it
   binds 8889/8890/… that Hermes never talks to, leaving a stray server eating VRAM.
@@ -374,15 +383,35 @@ There is no `on_model_switch` hook in Hermes, but `pre_api_request` carries the 
   another provider answered — never unloads. Without that guard, the first fallback would
   yank the model out from under the same turn.
 - At most one unload per turn, coalesced, off the turn path.
-- **Never unloads a desktop-app-owned backend.** When the app is running it owns both the
-  server and its model; Studio's own 900 s idle timer handles that case, and yanking the
-  model would interfere with normal Unsloth use. Only a headless, Hermes-owned backend is
-  unloaded. Set `unload_on_switch: false` to disable entirely.
+- **Never unloads a desktop-app-owned backend.** When the app is running it owns the
+  server and its model; yanking the model would interfere with normal Unsloth use. Only a
+  headless, Hermes-owned backend is unloaded. Set `unload_on_switch: false` to disable
+  entirely. The request-driven **Model auto-switch** setting is still kept off (on either
+  backend owner) so a prompt cannot reload a model that was unloaded.
 
 Measured end to end: after switching a turn to `commandcode`, the model was unloaded and
 VRAM dropped from **21,708 MiB to 2,389 MiB**, with the plugin logging the unload. A direct
 call to `POST /api/inference/unload {"model_path": id}` took the same server from 21,184 to
 2,087 MiB, confirming the API itself frees the memory rather than just clearing state.
+
+## Warm on select
+
+Selecting an Unsloth model as the main model in Hermes warms that exact model immediately,
+without waiting for the first turn. There is no model-selected plugin hook, so the dashboard
+backend watches `config.yaml`'s `(mtime, size)` once a second (one `stat`; the file is parsed
+only when it changes) and reacts when the main assignment moves to the Unsloth provider — by
+provider slug or by endpoint, read from `model.provider` / `model.default` / `model.base_url`
+(what the picker and Settings write). It then runs the same load path as the chip's Load
+button for the picked model, but **never downloads**: weights must already be on disk. The
+provider's own pin (`providers.unsloth.model`) and whatever Studio last loaded are ignored
+when choosing the target — a different resident model is replaced by the pick for main, and a
+new pick made while an older load is still running is queued and warmed as soon as that load
+settles. The first assignment seen after start is the baseline, so a plain Hermes boot still
+never starts Studio; `autostart: false` is honoured; and the 240 s per-target cooldown only
+dedupes the identical event while Studio is empty (a real switch is never swallowed).
+Because Studio's request-driven model auto-switch is kept **off**, a model that was
+unloaded stays unloaded when another session (where it is still selected) sends a prompt;
+the next active pick is what warms it again.
 
 ## Performance
 
@@ -402,7 +431,9 @@ The desktop-app probe is a direct `CreateToolhelp32Snapshot` walk rather than a
 every process. The walk runs only off the turn path (inside the unload thread), and the
 dashboard's read-only `/status` memoizes it for 10 s because the chip polls every 5 s.
 `/unload` always re-checks live: it destroys state, so ownership must not come from a
-cache.
+cache. On an Unsloth turn the hook also reads Studio's `openai-auto-switch` setting before
+the API call (one local GET; a PUT only when it is on), so a request can never reload an
+unloaded model.
 
 Each memo is keyed on the file's `(mtime, size)`, so an edit to `config.yaml` or `.env`
 invalidates it; `_studio_home` uses a 60 s TTL because a moved install is rare.

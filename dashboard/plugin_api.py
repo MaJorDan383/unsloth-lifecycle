@@ -13,15 +13,18 @@ Routes
 - ``GET  /status``   backend liveness, resident model(s), app ownership, settings
 - ``POST /unload``   free VRAM now (refused while the desktop app owns the backend)
 - ``POST /settings`` toggle ``unload_on_switch``
+- ``POST /load``     load a chosen model (starts Studio headlessly first if needed)
 
-Deliberately no /load here: loading a model is Studio's business and the agent
-half already does it on demand.
+Warm on select: a background thread watches ``config.yaml``'s (mtime, size) and, when the
+main model assignment changes to an Unsloth model, runs the same load path without
+downloading weights. See "warm on select" at the bottom of this file.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -38,6 +41,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 router = APIRouter()
+# Same logger name the agent half uses, so the gateway's plugin-log settings and log
+# filters treat the dashboard events (warm on select, load progress) the same way.
+logger = logging.getLogger("hermes_plugins.unsloth_lifecycle")
 
 _PLUGIN_ID = "unsloth-lifecycle"
 _DEFAULT_BASE_URL = "http://127.0.0.1:8888"
@@ -72,10 +78,21 @@ def _read_json_file(path: Path) -> dict:
 
 
 def _write_json_atomic(path: Path, data: dict) -> None:
-    """Temp + os.replace, so the agent never reads a half-written file."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    """Temp + os.replace, so the agent never reads a half-written file.
+
+    Per-process/thread temp names keep concurrent toggle writers from replacing each
+    other's staging file out from under an os.replace.
+    """
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ── config / endpoint resolution ────────────────────────────────────────────
@@ -83,6 +100,7 @@ def _write_json_atomic(path: Path, data: dict) -> None:
 
 _SETTINGS_CACHE: dict | None = None
 _SETTINGS_AT = 0.0
+_OVERRIDE_LOCK = threading.Lock()
 
 
 def _settings() -> dict:
@@ -103,10 +121,18 @@ def _settings() -> dict:
         cfg = load_config_readonly() or {}
         entry = ((cfg.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
         user = entry.get("settings") if isinstance(entry, dict) else None
+        explicit_endpoint = False
+        explicit_key = False
         if isinstance(user, dict):
             for key in ("provider", "base_url", "key_env"):
                 if user.get(key):
-                    out[key] = str(user[key])
+                    text = str(user[key]).strip()
+                    if text:
+                        out[key] = text
+                        if key == "base_url":
+                            explicit_endpoint = True
+                        elif key == "key_env":
+                            explicit_key = True
             if "unload_on_switch" in user:
                 out["unload_on_switch"] = _as_bool(user["unload_on_switch"], True)
             if "autostart" in user:
@@ -117,11 +143,17 @@ def _settings() -> dict:
         for flag in ("unload_on_switch", "autostart"):
             if flag in override:
                 out[flag] = _as_bool(override[flag], out[flag])
-        # The provider block wins for the endpoint, matching the agent half.
+        # The provider block supplies the endpoint when the plugin setting did not name
+        # one. An explicit plugin base_url/key_env stays authoritative, matching the
+        # agent half.
         prov = (cfg.get("providers") or {}).get(out["provider"]) or {}
         if isinstance(prov, dict):
-            out["base_url"] = str(prov.get("base_url") or out["base_url"])
-            out["key_env"] = str(prov.get("key_env") or out["key_env"])
+            if not explicit_endpoint:
+                text = str(prov.get("base_url") or out["base_url"]).strip()
+                out["base_url"] = text or out["base_url"]
+            if not explicit_key:
+                text = str(prov.get("key_env") or out["key_env"]).strip()
+                out["key_env"] = text or out["key_env"]
     except Exception:  # health: allow BLE001
         pass
     _SETTINGS_CACHE, _SETTINGS_AT = dict(out), time.monotonic()
@@ -143,12 +175,32 @@ def _as_bool(value: Any, default: bool) -> bool:
 
 
 def _api_root(base_url: str) -> str:
-    """Provider ``base_url`` minus its OpenAI suffix (``/v1``): control routes live on the root."""
-    url = (base_url or "").strip().rstrip("/")
+    """Provider ``base_url`` minus its OpenAI suffix (``/v1``): control routes live on the root.
+
+    A scheme-less base URL (``host:8888/v1``) is normalised to ``http://`` exactly like the
+    agent half, so both halves probe the same endpoint instead of the dashboard reading it
+    as an unparseable URL and reporting Studio down.
+    """
+    url = (base_url or "").strip()
+    if url and "//" not in url:
+        url = "http://" + url
+    url = url.rstrip("/")
     for suffix in ("/v1/chat/completions", "/v1", "/api"):
         if url.lower().endswith(suffix):
             return url[: -len(suffix)]
     return url
+
+
+def _env_value(text: str, key_env: str) -> str:
+    """Value of *key_env* in a .env body, accepting an optional ``export`` prefix."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        name, sep, value = line.partition("=")
+        if sep and name.strip() == key_env:
+            return value.strip().strip('"').strip("'")
+    return ""
 
 
 def _api_key(key_env: str) -> str:
@@ -156,19 +208,29 @@ def _api_key(key_env: str) -> str:
     if val:
         return val
     try:
-        home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+        # _hermes_home() resolves an edited config.yaml path when the environment does not
+        # carry HERMES_HOME (the dashboard can be started by a hidden launcher).
+        home = _hermes_home()
         env_path = home / ".env"
         if env_path.is_file():
-            for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if line.startswith(f"{key_env}="):
-                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+            return _env_value(
+                env_path.read_text(encoding="utf-8", errors="replace"), key_env)
     except Exception:  # health: allow BLE001
         pass
     return ""
 
 
 # ── studio probing ──────────────────────────────────────────────────────────
+
+
+def _root_port(root: str) -> int:
+    """Concrete port for a Studio root URL: explicit, else 443 for https or 8888."""
+    try:
+        parsed = urllib.parse.urlparse((root or "").strip())
+        scheme = (parsed.scheme or "http").lower()
+        return parsed.port or (443 if scheme == "https" else 8888)
+    except Exception:  # health: allow BLE001
+        return 8888
 
 
 def _get(url: str, key: str, timeout: float = _PROBE_TIMEOUT) -> tuple[int, bytes]:
@@ -179,6 +241,11 @@ def _get(url: str, key: str, timeout: float = _PROBE_TIMEOUT) -> tuple[int, byte
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
+        # Close the error response; otherwise its socket lingers until GC.
+        try:
+            exc.close()
+        except Exception:  # health: allow BLE001
+            pass
         return exc.code, b""
     except Exception:  # health: allow BLE001
         return 0, b""
@@ -294,14 +361,20 @@ def _inference_state(root: str, key: str, timeout: float = _STATE_TIMEOUT) -> tu
     """
     data = _json(f"{root}/api/inference/status", key, timeout)
     data = data if isinstance(data, dict) else {}
-    loaded = [m for m in (data.get("loaded") or []) if isinstance(m, str) and m.strip()]
+    raw_loaded = data.get("loaded")
+    if not isinstance(raw_loaded, list):
+        raw_loaded = []
+    loaded = [m for m in raw_loaded if isinstance(m, str) and m.strip()]
     if not loaded:
         # ``loaded`` is authoritative; ``active_model`` is only a fallback for a build
         # that reports it alone (see the agent half).
         active = str(data.get("active_model") or "").strip()
         if active:
             loaded = [active]
-    loading = [m for m in (data.get("loading") or []) if isinstance(m, str) and m.strip()]
+    raw_loading = data.get("loading")
+    if not isinstance(raw_loading, list):
+        raw_loading = []
+    loading = [m for m in raw_loading if isinstance(m, str) and m.strip()]
     return loaded, loading
 
 
@@ -348,11 +421,13 @@ def _studio_home():
 _INVENTORY_TTL_S = 300.0
 _INVENTORY_CACHE: list = []
 _INVENTORY_AT = 0.0
+_INVENTORY_ROOT = ""
 def _inventory(root: str, key: str) -> list:
-    """Studio's local model inventory (cached), or the last good copy on failure."""
-    global _INVENTORY_CACHE, _INVENTORY_AT
+    """Studio's local model inventory (cached per endpoint), or the last good copy."""
+    global _INVENTORY_CACHE, _INVENTORY_AT, _INVENTORY_ROOT
     now = time.monotonic()
-    if _INVENTORY_AT and (now - _INVENTORY_AT) < _INVENTORY_TTL_S:
+    if (_INVENTORY_AT and _INVENTORY_ROOT == root
+            and (now - _INVENTORY_AT) < _INVENTORY_TTL_S):
         return _INVENTORY_CACHE
     data = _json(f"{root}/api/models/local", key, 2.0)
     if isinstance(data, dict):
@@ -361,7 +436,8 @@ def _inventory(root: str, key: str) -> list:
         entries = data.get("models")
         _INVENTORY_CACHE = entries if isinstance(entries, list) else []
         _INVENTORY_AT = now
-    return _INVENTORY_CACHE
+        _INVENTORY_ROOT = root
+    return _INVENTORY_CACHE if _INVENTORY_ROOT == root else []
 
 
 def _catalog_module():
@@ -498,13 +574,18 @@ def _wait_health(root: str, key: str, deadline_s: float = 180.0) -> bool:
 
 # One load at a time, tracked so the chip can show progress and never double-spawns.
 _BUSY: dict = {"loading": False, "phase": "", "target": "", "since": 0.0, "error": "",
-               "download": {}, "warning": ""}
+               "download": {}, "warning": "", "load_variant": ""}
 _BUSY_LOCK = threading.Lock()
 
 
 def _set_busy(**fields) -> None:
     with _BUSY_LOCK:
         _BUSY.update(fields)
+        failed_target = (str(_BUSY.get("target") or "")
+                         if fields.get("loading") is False and fields.get("phase") == "error"
+                         else "")
+    if failed_target:
+        _clear_warm_stamp(failed_target)
 
 
 def _busy_snapshot() -> dict:
@@ -539,7 +620,7 @@ def status() -> dict:
     # Studio is closed. Only then spend a bounded HTTP probe.
     parsed = urllib.parse.urlparse(root)
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 8888
+    port = _root_port(root)
     up = _launcher().port_open(host, port, 0.15) and _health_ok(root, key)
     loaded, studio_loading = _inference_state(root, key) if up else ([], [])
     app_pid = _desktop_app_pid()
@@ -662,11 +743,15 @@ def unload(body: _UnloadBody | None = None) -> Any:
             req.add_header("Authorization", f"Bearer {key}")
         try:
             with urllib.request.urlopen(req, timeout=_UNLOAD_TIMEOUT) as resp:
-                if resp.status == 200:
+                if 200 <= resp.status < 300:
                     unloaded.append(mid)
                 else:
                     failed.append({"model": mid, "status": resp.status})
         except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:  # health: allow BLE001
+                pass
             failed.append({"model": mid, "status": exc.code})
         except Exception as exc:  # health: allow BLE001
             failed.append({"model": mid, "error": type(exc).__name__})
@@ -700,23 +785,26 @@ def _hermes_home() -> Path:
 
 _PROVIDER_CACHE: dict | None = None
 _PROVIDER_AT = 0.0
+_PROVIDER_SLUG = ""
 _CONFIG_TTL_S = 5.0
 
 
 def _unsloth_provider() -> dict:
     # A config read costs ~0.9 s on this host (load_config_readonly parses the whole file).
     # /status polled every second cannot pay that, so the answer is memoized briefly.
-    global _PROVIDER_CACHE, _PROVIDER_AT
+    global _PROVIDER_CACHE, _PROVIDER_AT, _PROVIDER_SLUG
     now = time.monotonic()
-    if _PROVIDER_CACHE is not None and (now - _PROVIDER_AT) < _CONFIG_TTL_S:
+    slug = str(_settings().get("provider") or "unsloth").strip() or "unsloth"
+    if (_PROVIDER_CACHE is not None and _PROVIDER_SLUG == slug
+            and (now - _PROVIDER_AT) < _CONFIG_TTL_S):
         return dict(_PROVIDER_CACHE)
 
     try:
         from hermes_cli.config import load_config_readonly
 
-        prov = ((load_config_readonly() or {}).get("providers") or {}).get("unsloth")
+        prov = ((load_config_readonly() or {}).get("providers") or {}).get(slug)
         if isinstance(prov, dict) and prov:
-            _PROVIDER_CACHE, _PROVIDER_AT = dict(prov), now
+            _PROVIDER_CACHE, _PROVIDER_AT, _PROVIDER_SLUG = dict(prov), now, slug
             return prov
     except Exception:  # health: allow BLE001
         pass
@@ -727,9 +815,9 @@ def _unsloth_provider() -> dict:
         import yaml
 
         cfg = yaml.safe_load((_hermes_home() / "config.yaml").read_text(encoding="utf-8")) or {}
-        prov = ((cfg.get("providers") or {}).get("unsloth")) or {}
+        prov = ((cfg.get("providers") or {}).get(slug)) or {}
         if isinstance(prov, dict):
-            _PROVIDER_CACHE, _PROVIDER_AT = dict(prov), now
+            _PROVIDER_CACHE, _PROVIDER_AT, _PROVIDER_SLUG = dict(prov), now, slug
             return prov
         return {}
     except Exception:  # health: allow BLE001
@@ -788,17 +876,21 @@ _VARIANTS_CACHE: dict = {}
 def _variants(root: str, key: str, repo_id: str) -> list:
     """Studio's GGUF quant list for a repo (cached; it changes only on a new upload)."""
     now = time.monotonic()
-    hit = _VARIANTS_CACHE.get(repo_id)
+    # Key by server root too: a changed base_url can point at a different Studio cache.
+    cache_key = (root, repo_id)
+    hit = _VARIANTS_CACHE.get(cache_key)
     if hit and (now - hit[0]) < _VARIANTS_TTL_S:
         return hit[1]
     url = f"{root}/api/hub/gguf-variants?repo_id=" + urllib.parse.quote(repo_id, safe="")
     data = _json(url, key, 30.0)
     out = []
-    if isinstance(data, dict):
+    if isinstance(data, dict) and isinstance(data.get("variants"), list):
         for v in data.get("variants") or []:
             if isinstance(v, dict) and v.get("quant"):
                 out.append(v)
-    _VARIANTS_CACHE[repo_id] = (now, out)
+        # Cache only a real answer. Caching a timeout/None as [] would make the next
+        # 10 minutes look like the repo has no downloadable variants.
+        _VARIANTS_CACHE[cache_key] = (now, out)
     return out
 
 
@@ -865,10 +957,10 @@ def _saved_variants(repo_id: str) -> dict:
 
         home = _studio_home()
         if home is None:
-            return set()
+            return {}
         db = Path(home) / "studio.db"
         if not db.is_file():
-            return set()
+            return {}
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         try:
             row = con.execute(
@@ -877,7 +969,7 @@ def _saved_variants(repo_id: str) -> dict:
         finally:
             con.close()
         if not row:
-            return set()
+            return {}
         overrides = json.loads(row[0]) or {}
         prefix = repo_id + ":"
         return {str(k)[len(prefix):]: (v or {}) for k, v in overrides.items()
@@ -1001,6 +1093,10 @@ def _start_download(root: str, key: str, repo_id: str, quant: str) -> tuple:
             # an empty error message.
             return 200 <= resp.status < 300, ""
     except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:  # health: allow BLE001
+            pass
         return False, f"download refused ({exc.code})"
     except Exception as exc:  # health: allow BLE001
         return False, f"{type(exc).__name__}: {exc}"[:150]
@@ -1013,6 +1109,10 @@ def _download_state(root: str, key: str, repo_id: str, quant: str) -> dict:
     prog = _json(f"{root}/api/hub/gguf-download-progress?repo_id={q}&gguf_variant={v}",
                  key, 20.0) or {}
     st = _json(f"{root}/api/hub/download-status?repo_id={q}&gguf_variant={v}", key, 20.0) or {}
+    if not isinstance(prog, dict):
+        prog = {}
+    if not isinstance(st, dict):
+        st = {}
     total = int(prog.get("expected_bytes") or 0)
     done = int(prog.get("completed_bytes") or prog.get("downloaded_bytes") or 0)
     state = str(st.get("state") or "")
@@ -1055,11 +1155,14 @@ def _wait_resident_download(root: str, key: str, model: str,
     Its model inventory is cached, so a completed download is briefly invisible and loading
     straight away fails. Invalidate the same cache the chip reads and poll.
     """
-    global _INVENTORY_AT
+    global _INVENTORY_AT, _INVENTORY_CACHE, _INVENTORY_ROOT
     end = time.monotonic() + deadline_s
     while time.monotonic() < end:
         _INVENTORY_AT = 0.0
-        _INVENTORY_CACHE.clear()
+        _INVENTORY_ROOT = ""
+        # Replace the list rather than clear() it in place: a /status poll may be iterating
+        # the previous list on another thread, and clearing it would drop that poll's rows.
+        _INVENTORY_CACHE = []
         if _is_local(root, key, model):
             return True
         time.sleep(3.0)
@@ -1067,7 +1170,7 @@ def _wait_resident_download(root: str, key: str, model: str,
 
 
 def _load_worker(root: str, key: str, model: str, allow_start: bool,
-                 allow_download: bool = False) -> None:
+                 allow_download: bool = False, require_local: bool = False) -> None:
     """Start the backend if needed, then load *model*. Runs off the request thread.
 
     Both halves of this are slow -- booting Studio takes tens of seconds and pulling a large
@@ -1089,7 +1192,7 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool,
             parsed = urllib.parse.urlparse(root)
             # The port is the one Hermes will talk to. Reading it off the launcher module
             # added an attribute lookup that could fail; the URL is the actual source of truth.
-            port = parsed.port or 8888
+            port = _root_port(root)
             # Never spawn a duplicate: something may already hold the port and be booting,
             # and Studio's --api-only does not abort on an existing instance -- it silently
             # binds 8889 and Hermes never talks to it.
@@ -1126,31 +1229,42 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool,
                 if not ok:
                     _set_busy(loading=False, phase="error", error=err, download={})
                     return
-            else:
-                _set_busy(phase="downloading",
-                          download={"quant": quant, "bytes": 0, "total": size, "percent": 0.0})
-            deadline = time.time() + _DOWNLOAD_DEADLINE_S
-            while time.time() < deadline:
-                d = _download_state(root, key, model, quant)
-                d["quant"] = quant
-                _set_busy(download=d)
-                if d["complete"]:
-                    break
-                if d["state"] == "error" and d["error"]:
+                deadline = time.time() + _DOWNLOAD_DEADLINE_S
+                while time.time() < deadline:
+                    d = _download_state(root, key, model, quant)
+                    d["quant"] = quant
+                    _set_busy(download=d)
+                    if d["complete"]:
+                        break
+                    if d["state"] == "error" and d["error"]:
+                        _set_busy(loading=False, phase="error",
+                                  error=str(d["error"])[:200], download={})
+                        return
+                    time.sleep(2.0)
+                else:
                     _set_busy(loading=False, phase="error",
-                              error=str(d["error"])[:200], download={})
+                              error="the download did not finish in time", download={})
                     return
-                time.sleep(2.0)
             else:
-                _set_busy(loading=False, phase="error",
-                          error="the download did not finish in time", download={})
-                return
+                # The chosen variant is already complete on disk; Studio just did not report
+                # it in _is_local yet. Wait for Studio to see the weights -- never show a 0%
+                # "downloading" progress line for a finished file.
+                _set_busy(phase="waiting-resident", download={})
             if not _wait_resident_download(root, key, model):
                 _set_busy(loading=False, phase="error",
                           error="the download finished but Studio does not see the weights",
                           download={})
                 return
             _set_busy(download={})
+
+        # An automatic warm (main model selected in Hermes) must never turn a load into a
+        # multi-GB download. The route refuses non-local models while Studio is up; this is
+        # the same refusal for the warm path, where Studio may only have just been started.
+        if require_local and not _is_local(root, key, model):
+            _set_busy(loading=False, phase="error",
+                      error=f"{model} is not on disk — download it in Studio or click Load "
+                            f"in the Unsloth chip to fetch it.")
+            return
 
         _set_busy(phase="loading")
         # The Studio settings for a model are stored PER VARIANT (key "<repo>:<quant>"), and are
@@ -1174,11 +1288,15 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool,
             req.add_header("Authorization", f"Bearer {key}")
         try:
             with urllib.request.urlopen(req, timeout=_LOAD_TIMEOUT) as resp:
-                if resp.status != 200:
+                if not (200 <= resp.status < 300):
                     _set_busy(loading=False, phase="error",
                               error=f"load returned {resp.status}")
                     return
         except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:  # health: allow BLE001
+                pass
             _set_busy(loading=False, phase="error", error=f"load refused ({exc.code})")
             return
         except Exception as exc:  # health: allow BLE001
@@ -1199,9 +1317,9 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool,
         loaded, _loading = _inference_state(root, key)
         ctx = 0
         if model in loaded:
-            status = _json(f"{root}/api/inference/status", key, 10.0) or {}
+            status = _json(f"{root}/api/inference/status", key, 10.0)
             try:
-                ctx = int(status.get("context_length") or 0)
+                ctx = int(status.get("context_length") or 0) if isinstance(status, dict) else 0
             except Exception:  # health: allow BLE001
                 ctx = 0
         warning = ""
@@ -1247,6 +1365,12 @@ def load_model_route(payload: dict) -> Any:
             content={"ok": False, "error": f"{model} is not in the catalog",
                      "models": known})
 
+    # Residency is authoritative: a loaded model is on disk even if Studio's cached-path
+    # endpoint is having a bad day. Check it before the on-disk probe so clicking Load on
+    # the resident row never reports "not on disk".
+    if model in resident:
+        return {"ok": True, "loaded": model, "note": "already loaded"}
+
     # Studio will happily accept a load for a model whose weights are missing and turn it
     # into a multi-gigabyte download that holds its inference lock for tens of minutes --
     # observed live: a 27-minute "load" with flat VRAM and no local files. Say so instead.
@@ -1261,9 +1385,6 @@ def load_model_route(payload: dict) -> Any:
                                   "downloaded first. Download it in Studio, or send "
                                   "{\"download\": true} to fetch it here."})
 
-    if resident and resident[0] == model:
-        return {"ok": True, "loaded": model, "note": "already loaded"}
-
     with _BUSY_LOCK:
         if _BUSY["loading"]:
             # Copy the dict rather than calling _busy_snapshot(): that helper takes this
@@ -1273,7 +1394,8 @@ def load_model_route(payload: dict) -> Any:
         else:
             busy_now = None
             _BUSY.update(loading=True, phase="starting", target=model,
-                         since=time.time(), error="")
+                         since=time.time(), error="", warning="", download={},
+                         load_variant="")
     if busy_now is not None:
         return JSONResponse(
             status_code=409,
@@ -1282,9 +1404,16 @@ def load_model_route(payload: dict) -> Any:
 
     allow_start = _as_bool(payload.get("start"), bool(settings["autostart"]))
     allow_download = _as_bool(payload.get("download"), False)
-    threading.Thread(target=_load_worker,
-                     args=(root, key, model, allow_start, allow_download),
-                     name="unsloth-load", daemon=True).start()
+    try:
+        threading.Thread(target=_load_worker,
+                         args=(root, key, model, allow_start, allow_download),
+                         name="unsloth-load", daemon=True).start()
+    except Exception as exc:  # health: allow BLE001
+        logger.warning("unsloth-lifecycle: could not start load worker", exc_info=True)
+        _set_busy(loading=False, phase="error",
+                  error=f"could not start load worker: {type(exc).__name__}")
+        return JSONResponse(status_code=500,
+                            content={"ok": False, "error": "could not start load worker"})
     return {"ok": True, "accepted": True, "target": model, "download": allow_download,
             # A resident model is not the test: a live backend with the WRONG model loaded
             # needs a swap, not a start. Observed live -- this reported True while the
@@ -1302,23 +1431,307 @@ def settings_write(payload: dict) -> Any:
     cycles that could each drop the other's change. One writer per file removes the race
     entirely, and the agent merges this file over the config defaults.
     """
+    global _SETTINGS_CACHE, _SETTINGS_AT
     keys = [k for k in _TOGGLE_KEYS if k in payload]
     if not keys:
         return JSONResponse(status_code=400, content={"ok": False, "error": "nothing to set"})
 
     path = _PLUGIN_DIR / _OVERRIDE_NAME
     try:
-        current = _read_json_file(path)
-        written = {}
-        for key in keys:
-            written[key] = _as_bool(payload[key], current.get(key, True))
-            current[key] = written[key]
-        _write_json_atomic(path, current)
-        # A write must be visible to the very next /status, so drop the memo.
-        global _SETTINGS_CACHE, _SETTINGS_AT
-        _SETTINGS_CACHE, _SETTINGS_AT = None, 0.0
+        with _OVERRIDE_LOCK:
+            current = _read_json_file(path)
+            written = {}
+            for key in keys:
+                written[key] = _as_bool(payload[key], current.get(key, True))
+                current[key] = written[key]
+            _write_json_atomic(path, current)
+            # A write must be visible to the very next /status, so drop the memo.
+            _SETTINGS_CACHE, _SETTINGS_AT = None, 0.0
     except PermissionError as exc:
         return JSONResponse(status_code=403, content={"ok": False, "error": str(exc)})
     except Exception as exc:  # health: allow BLE001
         return JSONResponse(status_code=500, content={"ok": False, "error": type(exc).__name__})
     return {"ok": True, **written}
+
+
+# ── warm on select ──────────────────────────────────────────────────────────
+#
+# Hermes exposes no "model selected" plugin hook, so the selection is read from its
+# canonical record, config.yaml. One stat per second is the whole cost; the file is only
+# parsed when its (mtime, size) changes, and Studio is only touched when the main model
+# assignment changes to an Unsloth model. Only the main model slot is a selection: the
+# picked ``model.default`` (what Hermes sends the turn to) is the warm target. The provider
+# pin and Studio's resident model are never used to pick the target -- a different resident
+# model is replaced by the pick for main. The first assignment seen after start is the
+# baseline, so a plain Hermes boot still never starts Studio (v1.16.4 contract); only a
+# CHANGE warms.
+
+_WARM_WATCH_S = 1.0
+_WARM_COOLDOWN_S = 240.0
+_WARM_STAMP = "warm_on_select.json"
+
+
+def _clear_warm_stamp(model: str) -> None:
+    """Drop the warm cooldown stamp after a failed attempt for *model*.
+
+    The cooldown exists to absorb one config write seen twice. Leaving it in place after a
+    failed warm (bad settings, Studio refusing the load) suppressed a retry on the same
+    pick for four minutes even after the user fixed the cause.
+    """
+    try:
+        stamp = _read_cache(_WARM_STAMP)
+        if isinstance(stamp, dict) and stamp.get("target") == model:
+            _cache_file(_WARM_STAMP).unlink(missing_ok=True)
+    except Exception:  # health: allow BLE001
+        pass
+_WARM_WATCH_LOCK = threading.Lock()
+_WARM_WATCH_STARTED = False
+_WARM_PENDING: dict = {}
+_WARM_SELF = sys.modules.get(__name__)
+
+
+def _config_path() -> Path:
+    try:
+        from hermes_cli.config import get_config_path
+
+        return Path(get_config_path())
+    except Exception:  # health: allow BLE001
+        return _hermes_home() / "config.yaml"
+
+
+def _parse_config_file(path: Path) -> dict:
+    """The small read the watcher pays only when config.yaml actually changed.
+
+    Deliberately not ``load_config_readonly``: that costs ~0.9 s and this thread may run
+    while the gateway is busy serving requests. The same yaml fallback ``_unsloth_provider``
+    already uses is enough for the keys read here.
+    """
+    try:
+        import yaml
+
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # health: allow BLE001
+        return {}
+
+
+def _provider_matches_config(provider: str, base_url: str, target: str, target_url: str) -> bool:
+    """Slug or endpoint match, same rule as the agent half's ``_provider_matches``."""
+    if (provider or "").strip().lower() == target.lower():
+        return True
+    try:
+        a = urllib.parse.urlparse((base_url or "").strip())
+        b = urllib.parse.urlparse(target_url.strip())
+        if not (a.hostname and b.hostname):
+            return False
+        loopback = {"127.0.0.1", "0.0.0.0", "localhost", "::1"}
+        ha, hb = a.hostname.lower(), b.hostname.lower()
+        same_host = ha == hb or (ha in loopback and hb in loopback)
+        port_a = a.port or (443 if (a.scheme or "").lower() == "https" else 80)
+        port_b = b.port or (443 if (b.scheme or "").lower() == "https" else 80)
+        return same_host and port_a == port_b
+    except Exception:  # health: allow BLE001
+        return False
+
+
+def _warm_selection(cfg: dict) -> tuple:
+    """``(assignment_key, target_model, settings)`` from a parsed config.
+
+    ``target_model`` is the model Hermes will actually send turns to -- the main model
+    slot's ``model.default`` -- and is non-empty only when that slot resolves to the
+    Unsloth provider (by slug or by endpoint). The provider pin (``providers.<slug>.model``)
+    and whatever Studio last loaded are deliberately NOT consulted: selecting a local model
+    for the provider while another model is main must not warm anything, and a pick for
+    main must never be replaced by the last resident model.
+    """
+    settings = {"provider": "unsloth", "base_url": _DEFAULT_BASE_URL,
+                "key_env": _DEFAULT_KEY_ENV, "autostart": True}
+    try:
+        entry = ((cfg.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
+        user = entry.get("settings") if isinstance(entry, dict) else None
+        explicit_endpoint = False
+        explicit_key = False
+        if isinstance(user, dict):
+            for key in ("provider", "base_url", "key_env"):
+                if user.get(key):
+                    text = str(user[key]).strip()
+                    if text:
+                        settings[key] = text
+                        if key == "base_url":
+                            explicit_endpoint = True
+                        elif key == "key_env":
+                            explicit_key = True
+            if "autostart" in user:
+                settings["autostart"] = _as_bool(user["autostart"], True)
+        override = _read_json_file(_PLUGIN_DIR / _OVERRIDE_NAME)
+        if "autostart" in override:
+            settings["autostart"] = _as_bool(override["autostart"], settings["autostart"])
+        providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+        prov = providers.get(settings["provider"])
+        if not isinstance(prov, dict):
+            prov = {}
+        if prov:
+            if not explicit_endpoint:
+                text = str(prov.get("base_url") or settings["base_url"]).strip()
+                settings["base_url"] = text or settings["base_url"]
+            if not explicit_key:
+                text = str(prov.get("key_env") or settings["key_env"]).strip()
+                settings["key_env"] = text or settings["key_env"]
+        model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+        m_provider = str(model_cfg.get("provider") or "").strip()
+        m_default = str(model_cfg.get("default") or "").strip()
+        m_base = str(model_cfg.get("base_url") or "").strip()
+        # Only the main model slot counts as "picked for main". A change to the provider's
+        # own pin is not a main selection and must not warm anything.
+        assignment = (m_provider.lower(), m_default, m_base)
+        target = ""
+        if _provider_matches_config(m_provider, m_base or str(prov.get("base_url") or ""),
+                                    settings["provider"], settings["base_url"]):
+            target = m_default
+        return assignment, target, settings
+    except Exception:  # health: allow BLE001
+        return (None, "", settings)
+
+
+def _warm_now(model: str, settings: dict) -> None:
+    """Load *model* for a selection, asynchronously, and never download its weights.
+
+    *model* is always the main-model pick from ``config.yaml``. Studio's resident/loading
+    state is consulted only to avoid redundant work: if a DIFFERENT model is resident or
+    loading, the picked model is still loaded (it replaces the last one), and if a load of
+    an older pick is running the new pick is queued and warmed as soon as it settles.
+    """
+    try:
+        root = _api_root(str(settings["base_url"]))
+        key = _api_key(str(settings["key_env"]))
+        now = time.time()
+        studio_up = _health_ok(root, key)
+        loaded, loading = _inference_state(root, key) if studio_up else ([], [])
+        if studio_up and (model in loaded or model in loading):
+            _WARM_PENDING.clear()
+            return
+        allow_start = settings.get("autostart") is not False
+        if not studio_up and not allow_start:
+            _WARM_PENDING.clear()
+            logger.info("unsloth-lifecycle: not warming %s: Studio is down and autostart is off",
+                        model)
+            return
+        if studio_up and loading and model not in loading:
+            # Studio is busy loading another model (started from the GUI or a previous
+            # request). Sending a second /load now would collide with that load; keep the
+            # pick queued and let the watcher warm it once Studio has settled.
+            if _WARM_PENDING.get("target") != model:
+                logger.info(
+                    "unsloth-lifecycle: %s picked for main while Studio is loading %s; "
+                    "will warm the pick next", model, ", ".join(loading))
+            _WARM_PENDING.update(target=model, settings=dict(settings))
+            return
+        stamp = _read_cache(_WARM_STAMP)
+        stamp_at = stamp.get("at") if isinstance(stamp, dict) else None
+        same_recent = (isinstance(stamp_at, (int, float))
+                       and stamp.get("target") == model
+                       and (now - float(stamp_at)) < _WARM_COOLDOWN_S)
+        # Deduplicate only the identical event with an empty Studio (two gateway processes or
+        # a module remount seeing one write). A different resident/loading model is a real
+        # switch, so the cooldown must never swallow it -- that would leave the last model
+        # resident instead of the pick for main.
+        if same_recent and not loaded and not loading:
+            _WARM_PENDING.clear()
+            return
+        with _BUSY_LOCK:
+            if _BUSY.get("loading"):
+                if _BUSY.get("target") == model:
+                    return
+                _WARM_PENDING.update(target=model, settings=dict(settings))
+                logger.info(
+                    "unsloth-lifecycle: %s picked for main while %s is loading; will warm the pick next",
+                    model, _BUSY.get("target"))
+                return
+            _WARM_PENDING.clear()
+            _BUSY.update(loading=True, phase="starting", target=model, since=now, error="",
+                         download={}, warning="", load_variant="")
+        _write_cache(_WARM_STAMP, {"target": model, "at": now})
+        try:
+            threading.Thread(target=_load_worker,
+                             args=(root, key, model, allow_start, False, True),
+                             name="unsloth-warm", daemon=True).start()
+        except Exception as exc:  # health: allow BLE001
+            logger.warning("unsloth-lifecycle: could not start warm worker", exc_info=True)
+            _WARM_PENDING.clear()
+            _set_busy(loading=False, phase="error",
+                      error=f"could not start warm worker: {type(exc).__name__}")
+            return
+        logger.info("unsloth-lifecycle: Unsloth main model %s picked -> warming %s (resident: %s)",
+                    model, model, ", ".join(loaded) or "none")
+    except Exception:  # health: allow BLE001 -- a selection must never disturb the gateway
+        logger.debug("unsloth-lifecycle: warm on select failed", exc_info=True)
+
+
+def _warm_watch_loop() -> None:
+    path = _config_path()
+    last_sig = None
+    assignment = None
+    picked = ""
+    while True:
+        try:
+            if sys.modules.get(__name__) is not _WARM_SELF:
+                return  # module remounted: these globals are stale
+            try:
+                st = path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                time.sleep(_WARM_WATCH_S)
+                continue
+            if sig != last_sig:
+                cfg = _parse_config_file(path)
+                if not cfg:
+                    last_sig = None  # mid-write or unreadable: retry next second
+                else:
+                    last_sig = sig
+                    new_assignment, target, settings = _warm_selection(cfg)
+                    if new_assignment is not None:
+                        if assignment is None:
+                            assignment = new_assignment  # baseline: never warm on boot
+                            picked = target
+                        elif new_assignment != assignment:
+                            assignment = new_assignment
+                            picked = target
+                            _WARM_PENDING.clear()
+                            if target:
+                                _warm_now(target, settings)
+                        elif target != picked:
+                            picked = target
+            # If a pick arrived while an older model was still loading, warm the pick as soon
+            # as that load settles -- the model chosen for main wins over the last load.
+            queued = str(_WARM_PENDING.get("target") or "")
+            if queued and queued != picked:
+                _WARM_PENDING.clear()
+            elif queued and not _BUSY.get("loading"):
+                queued_settings = dict(_WARM_PENDING.get("settings") or {})
+                _warm_now(queued, queued_settings)
+                # _warm_now re-queues the pick when Studio is still settling an external
+                # load; keep it then. If it consumed or rejected the entry, drop it.
+                if _WARM_PENDING.get("target") != queued:
+                    _WARM_PENDING.clear()
+            time.sleep(_WARM_WATCH_S)
+        except Exception:  # health: allow BLE001
+            logger.debug("unsloth-lifecycle: warm watcher iteration failed", exc_info=True)
+            time.sleep(_WARM_WATCH_S)
+
+
+def _start_warm_watcher() -> None:
+    global _WARM_WATCH_STARTED
+    with _WARM_WATCH_LOCK:
+        if _WARM_WATCH_STARTED:
+            return
+        _WARM_WATCH_STARTED = True
+    try:
+        threading.Thread(target=_warm_watch_loop, name="unsloth-warm-watch",
+                         daemon=True).start()
+    except Exception:  # health: allow BLE001
+        with _WARM_WATCH_LOCK:
+            _WARM_WATCH_STARTED = False
+        logger.debug("unsloth-lifecycle: could not start warm watcher", exc_info=True)
+
+
+_start_warm_watcher()

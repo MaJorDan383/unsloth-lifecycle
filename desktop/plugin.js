@@ -6,8 +6,9 @@
  *
  *   1. **Models** — every chat model available (declared catalogue + Studio's local
  *      inventory). Each row is a Load button: it starts Studio headlessly (--api-only) if
- *      needed and loads that model, fetching its weights first when they are not on disk.
- *      The row of the model that is loaded is the Unload button instead (same spot, same
+ *      needed and loads that model; if the weights are not on disk the row switches to a
+ *      confirmed Load (downloads) action. The row of the model that is loaded is the
+ *      Unload button instead (same spot, same
  *      row) and frees VRAM now. Spinner on the working row, plus a phase line while a
  *      start, download or load runs. There is no other Load/Unload control in the menu.
  *   2. the auto-unload toggle ("Unload when a turn uses another provider").
@@ -83,6 +84,10 @@ function UnslothChip({ ctx }) {
   const [busyUnload, setBusy] = useState(false)
   const [busyLoad, setBusyLoad] = useState(false)
   const [notice, setNotice] = useState('')
+  // The rows do not carry a reliable on-disk flag: Studio's inventory path data is wrong
+  // on this host. A row whose load is refused with "not on disk" switches to the explicit
+  // two-step download action instead of guessing beforehand.
+  const [downloadFor, setDownloadFor] = useState('')
   // Bounded poll + unmount safety: a plugin reload during an unload otherwise leaves
   // timers writing into a disposed component.
   const timerRef = useRef(null)
@@ -105,6 +110,7 @@ function UnslothChip({ ctx }) {
   // A refusal is only meaningful for the state it was raised in.
   useEffect(() => {
     setNotice('')
+    setDownloadFor('')
   }, [status.data && status.data.loaded && status.data.loaded[0], status.data && status.data.app_pid])
 
   const state = status.data || { ok: false }
@@ -172,6 +178,7 @@ function UnslothChip({ ctx }) {
     const target = String(modelId || targetId || '').trim()
     setBusyLoad(true)
     setNotice('')
+    if (!download && downloadFor && downloadFor !== target) setDownloadFor('')
     ctx
       .rest('/load', {
         method: 'POST',
@@ -181,13 +188,21 @@ function UnslothChip({ ctx }) {
       .then((result) => {
         if (!aliveRef.current) return
         setBusyLoad(false)
-        if (result && result.ok === false) setNotice(result.error || 'load failed')
+        if (result && result.ok === false) {
+          const message = result.error || 'load failed'
+          setNotice(message)
+          setDownloadFor(!download && /not on disk/i.test(message) ? target : '')
+        } else {
+          setDownloadFor('')
+        }
         status.refetch()
       })
       .catch((err) => {
         if (!aliveRef.current) return
         setBusyLoad(false)
-        setNotice(err && err.message ? err.message : 'load failed')
+        const message = (err && err.message) || 'load failed'
+        setNotice(message)
+        setDownloadFor(!download && /not on disk/i.test(message) ? target : '')
         status.refetch()
       })
   }
@@ -205,7 +220,7 @@ function UnslothChip({ ctx }) {
   const progressNote = loadInFlight
     ? (phase === 'downloading' || phase === 'choosing')
       ? downloadLabel(serverBusy.download)
-      : phase === 'loading'
+      : phase === 'loading' || phase === 'waiting-resident'
         ? `Loading ${shortModel(serverBusy.target || targetId)}…`
         : 'Starting Unsloth…'
     : null
@@ -244,7 +259,7 @@ function UnslothChip({ ctx }) {
           // Load button (fetching missing weights first); the loaded model's row is Unload.
           ...(state.models || []).map((entry) => {
             const rowResident = Boolean(entry.resident)
-            const rowDrop = entry.local === false
+            const rowDrop = downloadFor === entry.id
             const rowDisabled = loadInFlight || busy || (rowResident && !state.can_unload)
             const rowBusy = rowResident ? busy : loadInFlight
             return jsx(DropdownMenuItem, {
