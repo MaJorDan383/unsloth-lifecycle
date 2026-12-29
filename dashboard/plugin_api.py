@@ -734,11 +734,14 @@ def unload(body: _UnloadBody | None = None) -> Any:
     if wanted:
         if wanted not in models:
             # Not a failure: the row's Load/Unload is stateful and can race a poll, so a model
-            # that is already gone is exactly the requested end state.
+            # that is already gone is exactly the requested end state. The warm stamp is
+            # dropped anyway: an explicit unload means the next pick must be able to reload.
+            _clear_warm_stamp(wanted)
             return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
                     "note": f"{wanted} is not resident"}
         models = [wanted]
     if not models:
+        _clear_warm_stamp("")
         return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
                 "note": "nothing is loaded"}
 

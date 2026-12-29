@@ -1166,35 +1166,41 @@ def _schedule_prompt_load(base_url: str, key: str, model: str) -> None:
             root = _api_root(base_url)
             if not _health_ok(root, key, PROBE_TIMEOUT_S):
                 return
-            loaded, loading = _inference_state(root, key)
-            if model in loaded or model in loading:
-                return
             # Use the mounted dashboard module itself: Hermes imports it under a generated
             # name, so ``from dashboard.plugin_api`` fails in the gateway and could create
-            # a second instance with disconnected watcher state.
+            # a second instance with disconnected watcher state. The module owns the
+            # inference-state reader and the warm/queue worker; the agent half has no
+            # private copies of either.
             api = _dashboard_api_module()
             if api is None:
                 logger.debug("unsloth-lifecycle: dashboard API is not mounted; "
                              "cannot load requested model")
                 return
-            is_local, warm_now = api._is_local, api._warm_now
+            is_local = api._is_local
+            warm_now = api._warm_now
 
             if not is_local(root, key, model):
                 logger.info("unsloth-lifecycle: %s was requested but is not on disk; "
                             "not downloading", model)
                 return
+            loaded, loading = api._inference_state(root, key)
+            if model in loaded or model in loading:
+                return
             logger.info("unsloth-lifecycle: Unsloth request for %s -> loading it", model)
-            _warm_now(model, {"base_url": base_url, "key_env": "", "autostart": True,
-                              "_api_key": key})
+            warm_now(model, {"base_url": base_url, "key_env": "", "autostart": True,
+                             "_api_key": key})
             # _warm_now returns as soon as its worker thread starts. Hold the flag until
             # the model is resident (or the load has clearly stopped) so a burst of
             # requests cannot start a second load of the same model.
             deadline = time.monotonic() + 600.0
             while time.monotonic() < deadline:
-                loaded, loading = _inference_state(root, key)
+                loaded, loading = api._inference_state(root, key)
                 if model in loaded:
                     return
                 if not loading:
+                    if not api._BUSY.get("loading"):
+                        logger.info("unsloth-lifecycle: prompt load of %s did not start; "
+                                    "releasing the in-flight marker", model)
                     return
                 time.sleep(1.5)
         except Exception:  # health: allow BLE001 -- a prompt must never fail the turn

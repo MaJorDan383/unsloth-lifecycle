@@ -70,7 +70,11 @@ function downloadLabel(d) {
 function label(state) {
   if (!state || state.ok === false) return 'Unsloth ?'
   if (!state.server_up) return 'Unsloth off'
-  if (state.loaded && state.loaded.length) return `Unsloth ${shortModel(state.loaded[0])}`
+  if (state.loaded && state.loaded.length) {
+    // A config that names a model the server does not serve must not look healthy.
+    if (state.default_stale) return `${shortModel(state.loaded[0])} · stale`
+    return `Unsloth ${shortModel(state.loaded[0])}`
+  }
   return 'Unsloth idle'
 }
 
@@ -130,13 +134,17 @@ function UnslothChip({ ctx }) {
   // busy.target); each model row passes its own id instead.
   const targetId = wantModel || (state.models && state.models[0] && state.models[0].id) || ''
 
-  const unload = () => {
+  const unload = (modelId) => {
     setBusy(true)
     setNotice('')
     ctx
-      // The bridge's default request budget is 30 s, but a large GGUF teardown can run
-      // for well over two minutes (Studio documents 160 s for a 600 GB model).
-      .rest('/unload', { method: 'POST', body: {}, timeoutMs: 210000 })
+      // Targeted unload: the row names the model it holds. A body-less POST would free
+      // every resident model, which is not what clicking a row asked for.
+      .rest('/unload', {
+        method: 'POST',
+        body: modelId ? { model: modelId } : {},
+        timeoutMs: 210000
+      })
       .then((result) => {
         if (!aliveRef.current) return
         if (result && result.ok === false) {
@@ -269,7 +277,7 @@ function UnslothChip({ ctx }) {
               disabled: rowDisabled,
               onSelect: () => {
                 if (rowDisabled) return
-                if (rowResident) unload()
+                if (rowResident) unload(entry.id)
                 else load(entry.id, rowDrop)
               },
               children: [
@@ -331,7 +339,15 @@ const CHIP_CSS = `
   overflow: hidden;
   text-overflow: ellipsis;
 }
-`
+/* The badge marks a pick that config.yaml still holds but the server is not serving. */
+.unsloth-stale-badge {
+  margin-left: 0.35rem;
+  padding: 0 0.3rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent, #4f9dff) 18%, transparent);
+  font-size: 0.85em;
+  font-weight: 600;
+}`
 
 export default {
   id: ID,
