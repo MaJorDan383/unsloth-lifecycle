@@ -1653,11 +1653,14 @@ def _warm_now(model: str, settings: dict) -> None:
         if studio_up and (model in loaded or model in loading):
             _WARM_PENDING.clear()
             return
-        allow_start = settings.get("autostart") is not False
-        if not studio_up and not allow_start:
+        # Picker/main-slot selections load into the visible Studio app so it can
+        # see the model -- never headless. Do not auto-spawn a headless --api-only
+        # instance; only warm when Studio is already running.
+        allow_start = False
+        if not studio_up:
             _WARM_PENDING.clear()
-            logger.info("unsloth-lifecycle: not warming %s: Studio is down and autostart is off",
-                        model)
+            logger.info("unsloth-lifecycle: not warming %s: Studio is not running; "
+                        "picker selection loads into the visible app", model)
             return
         if studio_up and loading and model not in loading:
             # Studio is busy loading another model (started from the GUI or a previous

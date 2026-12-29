@@ -1380,6 +1380,37 @@ finally:
     ul._UNLOADED_TURNS.clear()
     ul._SESSIONS_USING_UNSLOTH.clear()
 
+print("\n== warm-on-select never spawns headless ==")
+# Picker/main-slot selections must load into the VISIBLE Studio app so the app can
+# see the model. If Studio is not running, _warm_now must NOT spawn a headless
+# --api-only instance; it must leave the pick to the user (who starts Studio). The
+# chip's Load button may cold-start headlessly, but the selection warm path may not.
+_orig_warm = api._warm_now
+_orig_load_worker = api._load_worker
+_orig_health = api._health_ok
+_spawned = []
+_starts = []
+try:
+    api._health_ok = lambda root, key: False  # Studio down
+    api._load_worker = lambda root, key, model, *a, **k: (_starts.append(model) or None)
+    api._warm_now("Some/Model-GGUF", {"base_url": "http://127.0.0.1:8888/v1",
+                                      "key_env": "", "autostart": True})
+    check("warm-on-select with Studio down never loads (no headless spawn)",
+          _starts == [], str(_starts))
+    api._health_ok = lambda root, key: True
+    api._inference_state = lambda root, key, timeout=0: ([], [])
+    api._load_worker = lambda root, key, model, *a, **k: (_starts.append(model) or None)
+    api._set_busy(loading=False, phase="", target="", since=0.0, error="")
+    api._write_cache = lambda name, payload: None  # isolate from real stamp file
+    api._warm_now("Some/Model-GGUF", {"base_url": "http://127.0.0.1:8888/v1",
+                                      "key_env": "", "autostart": True})
+    check("warm-on-select with Studio up loads the model",
+          _starts == ["Some/Model-GGUF"], str(_starts))
+finally:
+    api._warm_now = _orig_warm
+    api._load_worker = _orig_load_worker
+    api._health_ok = _orig_health
+
 print()
 if fails:
     print("FAILURES:", fails)
