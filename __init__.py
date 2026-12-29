@@ -682,14 +682,36 @@ def _desktop_owner_env(home: Path) -> dict:
 
 
 def _spawn_server(home: Path, base_url: str) -> bool:
-    """Start the API headless and windowless. Returns False when it could not be launched.
+    """Start the Unsloth Studio desktop app (minimized) or API headless as fallback.
 
     The plugin must not own the server's lifetime, so exiting Hermes leaves it running —
     which on Windows needs no special flag, since a child outlives its parent by default.
-    What it *does* need is `_hidden_popen_kwargs()`: see there for why detaching would
-    reintroduce the console pop-up.
+
+    Preference: launch the desktop app (unsloth-studio.exe) minimized so the user can see
+    it in the taskbar and the app can see the loaded model. Fallback: headless --api-only
+    if the desktop app is not installed.
     """
     global _LAST_START_ERROR, _LAST_START_AT
+
+    # Try to launch the desktop app minimized first (Windows only).
+    launcher = _load_launcher()
+    desktop_app = launcher.find_desktop_app()
+    if desktop_app:
+        try:
+            ok, err = launcher.spawn_desktop_minimized(desktop_app)
+            if ok:
+                logger.info("unsloth-lifecycle: started Unsloth Studio desktop app (minimized) "
+                            "for %s", base_url)
+                _publish_runtime(last_spawn_at=time.time(), server_up=True, last_start_error="")
+                return True
+            else:
+                logger.warning("unsloth-lifecycle: desktop app launch failed: %s; "
+                               "falling back to headless", err)
+        except Exception as exc:  # health: allow BLE001
+            logger.warning("unsloth-lifecycle: desktop app launch exception: %s; "
+                           "falling back to headless", exc)
+
+    # Fallback: headless --api-only.
     argv = _launcher_argv(home, _port_of(base_url))
     if not argv:
         _LAST_START_ERROR = f"no managed Unsloth Studio install found under {home}"[:300]
@@ -711,7 +733,7 @@ def _spawn_server(home: Path, base_url: str) -> bool:
 
     try:
         subprocess.Popen(argv, **popen_kwargs)
-        logger.info("unsloth-lifecycle: started Unsloth Studio API on %s", base_url)
+        logger.info("unsloth-lifecycle: started Unsloth Studio API (headless) on %s", base_url)
         _publish_runtime(last_spawn_at=time.time(), server_up=True, last_start_error="")
         return True
     except Exception as exc:  # health: allow BLE001
@@ -1164,8 +1186,6 @@ def _schedule_prompt_load(base_url: str, key: str, model: str) -> None:
                 _PROMPT_LOAD_IN_FLIGHT = True
                 claimed = True
             root = _api_root(base_url)
-            if not _health_ok(root, key, PROBE_TIMEOUT_S):
-                return
             # Use the mounted dashboard module itself: Hermes imports it under a generated
             # name, so ``from dashboard.plugin_api`` fails in the gateway and could create
             # a second instance with disconnected watcher state. The module owns the
@@ -1176,19 +1196,29 @@ def _schedule_prompt_load(base_url: str, key: str, model: str) -> None:
                 logger.debug("unsloth-lifecycle: dashboard API is not mounted; "
                              "cannot load requested model")
                 return
-            is_local = api._is_local
             warm_now = api._warm_now
 
-            if not is_local(root, key, model):
-                logger.info("unsloth-lifecycle: %s was requested but is not on disk; "
-                            "not downloading", model)
-                return
-            loaded, loading = api._inference_state(root, key)
-            if model in loaded or model in loading:
-                return
-            logger.info("unsloth-lifecycle: Unsloth request for %s -> loading it", model)
-            warm_now(model, {"base_url": base_url, "key_env": "", "autostart": True,
-                             "_api_key": key})
+            studio_up = _health_ok(root, key, PROBE_TIMEOUT_S)
+            if not studio_up:
+                # Studio is down: call _warm_now directly so it can cold-start the
+                # desktop app (minimized) and load the model. Skip the is_local check
+                # because it requires Studio to be up.
+                logger.info("unsloth-lifecycle: Studio not running; cold-starting to "
+                            "load %s", model)
+                warm_now(model, {"base_url": base_url, "key_env": "", "autostart": True,
+                                 "_api_key": key})
+            else:
+                is_local = api._is_local
+                if not is_local(root, key, model):
+                    logger.info("unsloth-lifecycle: %s was requested but is not on disk; "
+                                "not downloading", model)
+                    return
+                loaded, loading = api._inference_state(root, key)
+                if model in loaded or model in loading:
+                    return
+                logger.info("unsloth-lifecycle: Unsloth request for %s -> loading it", model)
+                warm_now(model, {"base_url": base_url, "key_env": "", "autostart": True,
+                                 "_api_key": key})
             # _warm_now returns as soon as its worker thread starts. Hold the flag until
             # the model is resident (or the load has clearly stopped) so a burst of
             # requests cannot start a second load of the same model.

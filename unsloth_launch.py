@@ -187,13 +187,17 @@ def spawn_desktop_minimized(app_path: Path) -> tuple[bool, str]:
     }
 
     if os.name == "nt":
-        # STARTUPINFO with SW_SHOWMINIMIZED requests a minimized window.
-        # CREATE_NO_WINDOW suppresses any console window.
+        # STARTUPINFO with SW_SHOWMINIMIZED (2) requests a minimized window.
+        # CREATE_NO_WINDOW (0x08000000) suppresses any console window.
+        # STARTF_USESHOWWINDOW (0x00000001) tells Windows to honor wShowWindow.
+        SW_SHOWMINIMIZED = 2
+        STARTF_USESHOWWINDOW = 0x00000001
+        CREATE_NO_WINDOW = 0x08000000
         startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = subprocess.SW_SHOWMINIMIZED  # 2 = minimized
+        startupinfo.dwFlags |= STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = SW_SHOWMINIMIZED
         kwargs["startupinfo"] = startupinfo
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["creationflags"] = CREATE_NO_WINDOW
 
     try:
         subprocess.Popen([str(app_path)], **kwargs)
