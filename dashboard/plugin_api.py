@@ -1841,4 +1841,129 @@ def _start_warm_watcher() -> None:
         logger.debug("unsloth-lifecycle: could not start warm watcher", exc_info=True)
 
 
+# ── picker selection watch (state.db) ──────────────────────────────────────
+#
+# The Hermes picker writes the session's new model to state.db AT SELECTION
+# TIME (session.mutate -> update_session_model -> "UPDATE sessions SET
+# model = ?"). The config.yaml watcher above only sees the MAIN slot, and
+# pre_api_request only fires on the first prompt -- so a per-session picker
+# pick was invisible until the user sent a message. state.db is WAL (a
+# read-only reader never blocks the gateway), the sessions table is small and
+# indexed, and a read costs ~0.1 ms, so a read-only poll closes the gap: the
+# instant a session's model changes to an id the Unsloth catalog serves, warm
+# it -- no prompt required.
+#
+# Conservative by design:
+#   * only CHANGES are reacted to -- the first poll is a silent baseline, so
+#     stale sessions never warm on dashboard boot;
+#   * only ids the synced provider catalog actually serves are warmed, so a
+#     lookalike id on another provider never grabs VRAM;
+#   * _warm_now dedupes against the config watcher and the prompt path
+#     (cooldown stamp, already-resident check, busy check), so overlaps are
+#     harmless.
+# This is an acceleration, not the only path: if the dashboard is not running,
+# the first-prompt _schedule_prompt_load still warms the pick.
+
+_PICKER_WATCH_S = 1.5
+_PICKER_SELF = sys.modules.get(__name__)
+_picker_seen: dict = {}
+_picker_seen_lock = threading.Lock()
+_PICKER_WATCH_LOCK = threading.Lock()
+_PICKER_WATCH_STARTED = False
+
+
+def _state_db_path() -> Path:
+    return _hermes_home() / "state.db"
+
+
+def _unsloth_served_ids() -> set:
+    """Model ids the Unsloth provider currently serves (the synced catalog)."""
+    try:
+        return set(_declared_model_ids(_unsloth_provider()))
+    except Exception:  # health: allow BLE001
+        return set()
+
+
+def _read_session_models():
+    """``{session_id: model}`` from state.db, read-only. None when unavailable.
+
+    Read-only WAL connection: never blocks or contends with the gateway's
+    writes. Any DB problem (missing file, lock, schema drift) yields None and
+    the tick is skipped rather than raising.
+    """
+    db = _state_db_path()
+    if not db.is_file():
+        return None
+    try:
+        import sqlite3
+
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = con.execute("SELECT id, model FROM sessions").fetchall()
+        finally:
+            con.close()
+    except Exception:  # health: allow BLE001
+        return None
+    return {str(r[0]): str(r[1] or "") for r in rows if r and r[0]}
+
+
+def _picker_tick(seen: dict, current, served: set):
+    """One watcher tick, pure (no I/O, no warming). Returns ``(targets, next_seen)``.
+
+    ``current`` is ``{session_id: model}`` from state.db (None when the DB is
+    unavailable -- the tick is then a no-op). The FIRST tick with an empty
+    ``seen`` is a silent baseline: it records the current models and warms
+    nothing, so stale sessions never grab VRAM on dashboard boot. After that,
+    only sessions whose model CHANGED to an id in ``served`` are warmed.
+    """
+    if current is None:
+        return [], seen
+    if not seen:
+        return [], dict(current)  # baseline
+    changed = [m for sid, m in current.items() if seen.get(sid) != m]
+    targets = [m for m in changed if m and m in served] if served else []
+    return targets, dict(current)
+
+
+def _picker_watch_loop() -> None:
+    while True:
+        try:
+            if sys.modules.get(__name__) is not _PICKER_SELF:
+                return  # module remounted: these globals are stale
+            current = _read_session_models()
+            served = _unsloth_served_ids()
+            with _picker_seen_lock:
+                targets, next_seen = _picker_tick(_picker_seen, current, served)
+                _picker_seen.clear()
+                _picker_seen.update(next_seen)
+            for model in targets:
+                settings = _settings()
+                logger.info("unsloth-lifecycle: picker selection -> warming %s", model)
+                _warm_now(model, {
+                    "base_url": settings.get("base_url"),
+                    "key_env": settings.get("key_env"),
+                    "autostart": settings.get("autostart", True),
+                })
+            time.sleep(_PICKER_WATCH_S)
+        except Exception:  # health: allow BLE001
+            logger.debug("unsloth-lifecycle: picker watch iteration failed", exc_info=True)
+            time.sleep(_PICKER_WATCH_S)
+
+
+def _start_picker_watcher() -> None:
+    global _PICKER_WATCH_STARTED
+    with _PICKER_WATCH_LOCK:
+        if _PICKER_WATCH_STARTED:
+            return
+        _PICKER_WATCH_STARTED = True
+    try:
+        threading.Thread(target=_picker_watch_loop, name="unsloth-picker-watch",
+                         daemon=True).start()
+    except Exception:  # health: allow BLE001
+        with _PICKER_WATCH_LOCK:
+            _PICKER_WATCH_STARTED = False
+        logger.debug("unsloth-lifecycle: could not start picker watcher", exc_info=True)
+
+
 _start_warm_watcher()
+_start_picker_watcher()

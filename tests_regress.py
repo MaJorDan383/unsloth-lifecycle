@@ -1535,6 +1535,78 @@ finally:
     api._clear_warm_stamp = _orig_clear_stamp
     api._set_busy(loading=False, phase="", target="", since=0.0, error="")
 
+print("\n== picker selection watch (state.db) warms on pick, no prompt ==")
+# The Hermes picker writes the session's model to state.db at selection time.
+# The watcher must warm the instant a session's model changes to an Unsloth
+# catalog id -- but ONLY changes (a silent baseline on boot) and ONLY ids the
+# catalog serves. _picker_tick is pure, so this is tested without any I/O.
+import sqlite3 as _sqlite3
+import tempfile as _tf2
+
+tick = api._picker_tick
+SERVED = {"AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF", "live/a-GGUF"}
+
+# 1) First tick with an empty baseline records state and warms nothing.
+targets, seen = tick({}, {"s1": "github/auto", "s2": "auto/coding"}, SERVED)
+check("picker baseline warms nothing", targets == [] and seen == {"s1": "github/auto", "s2": "auto/coding"},
+      str((targets, seen)))
+
+# 2) A session switching TO an Unsloth catalog id is warmed.
+targets, seen2 = tick(seen, {"s1": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+                             "s2": "auto/coding"}, SERVED)
+check("picker pick of an Unsloth model warms it",
+      targets == ["AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"], str(targets))
+
+# 3) A session switching AWAY from Unsloth (or to a non-catalog id) is not warmed.
+targets, _ = tick(seen, {"s1": "github/auto", "s2": "some/other-model"}, SERVED)
+check("picker non-Unsloth changes do not warm", targets == [], str(targets))
+
+# 4) An unchanged session is not re-warmed every tick.
+base = {"s1": "live/a-GGUF"}
+targets, _ = tick(base, {"s1": "live/a-GGUF"}, SERVED)
+check("picker unchanged session is not re-warmed", targets == [], str(targets))
+
+# 5) An empty catalog (not synced yet) warms nothing even on a change.
+targets, _ = tick({"s1": "github/auto"}, {"s1": "live/a-GGUF"}, set())
+check("picker with an empty catalog warms nothing", targets == [], str(targets))
+
+# 6) A DB read failure (current=None) is a no-op that preserves the baseline.
+targets, seen3 = tick({"s1": "x"}, None, SERVED)
+check("picker DB unavailable is a no-op", targets == [] and seen3 == {"s1": "x"}, str((targets, seen3)))
+
+# 7) _read_session_models reads a real (temp) sessions table read-only.
+_tmpdir = _tf2.mkdtemp(prefix="ul_picker_")
+_db = Path(_tmpdir) / "state.db"
+_con = _sqlite3.connect(str(_db))
+_con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT)")
+_con.execute("INSERT INTO sessions VALUES ('sA', 'live/a-GGUF')")
+_con.execute("INSERT INTO sessions VALUES ('sB', NULL)")
+_con.commit()
+_con.close()
+_orig_home = api._hermes_home
+try:
+    api._hermes_home = lambda: Path(_tmpdir)
+    check("_read_session_models maps id->model (NULL model -> empty)",
+          api._read_session_models() == {"sA": "live/a-GGUF", "sB": ""},
+          str(api._read_session_models()))
+    # A missing DB yields None, not an exception.
+    api._hermes_home = lambda: Path(_tmpdir) / "nope"
+    check("_read_session_models with no DB returns None", api._read_session_models() is None)
+finally:
+    api._hermes_home = _orig_home
+    import shutil as _sh
+    _sh.rmtree(_tmpdir, ignore_errors=True)
+
+# 8) _unsloth_served_ids reflects the synced provider catalog (stubbed).
+_orig_prov = api._unsloth_provider
+try:
+    api._unsloth_provider = lambda: {"models": {"live/a-GGUF": {}, "x/SenseVoiceSmall-gguf": {}}}
+    check("_unsloth_served_ids returns the declared catalog ids",
+          api._unsloth_served_ids() == {"live/a-GGUF", "x/SenseVoiceSmall-gguf"},
+          str(api._unsloth_served_ids()))
+finally:
+    api._unsloth_provider = _orig_prov
+
 print()
 if fails:
     print("FAILURES:", fails)
