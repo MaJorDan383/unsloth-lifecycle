@@ -1654,14 +1654,43 @@ def _warm_now(model: str, settings: dict) -> None:
             _WARM_PENDING.clear()
             return
         # Picker/main-slot selections load into the visible Studio app so it can
-        # see the model -- never headless. Do not auto-spawn a headless --api-only
-        # instance; only warm when Studio is already running.
-        allow_start = False
+        # see the model -- never headless. If Studio is not running, cold-start the
+        # desktop app (minimized, no focus steal) and wait for it to become healthy.
+        allow_start = True
         if not studio_up:
-            _WARM_PENDING.clear()
-            logger.info("unsloth-lifecycle: not warming %s: Studio is not running; "
-                        "picker selection loads into the visible app", model)
-            return
+            logger.info("unsloth-lifecycle: Studio not running; cold-starting desktop app "
+                        "minimized to warm %s", model)
+            _set_busy(phase="starting")
+            # Try to launch the desktop app minimized.
+            try:
+                launcher = _launcher()
+                desktop_app = launcher.find_desktop_app()
+                if desktop_app:
+                    ok, err = launcher.spawn_desktop_minimized(desktop_app)
+                    if not ok:
+                        logger.warning("unsloth-lifecycle: could not launch desktop app: %s", err)
+                        _set_busy(loading=False, phase="error",
+                                  error=f"could not start Studio: {err}")
+                        return
+                else:
+                    logger.warning("unsloth-lifecycle: desktop app not found; "
+                                   "cannot cold-start Studio")
+                    _set_busy(loading=False, phase="error",
+                              error="Unsloth Studio desktop app not found")
+                    return
+            except Exception as exc:  # health: allow BLE001
+                logger.warning("unsloth-lifecycle: desktop app launch failed: %s", exc)
+                _set_busy(loading=False, phase="error",
+                          error=f"could not start Studio: {type(exc).__name__}")
+                return
+            # Wait for Studio to become healthy (desktop app takes 10-30s to start).
+            if not _wait_health(root, key, deadline_s=60.0):
+                logger.warning("unsloth-lifecycle: Studio did not become healthy after "
+                               "desktop app launch")
+                _set_busy(loading=False, phase="error",
+                          error="Studio did not start in time")
+                return
+            logger.info("unsloth-lifecycle: Studio is now healthy; proceeding with warm")
         if studio_up and loading and model not in loading:
             # Studio is busy loading another model (started from the GUI or a previous
             # request). Sending a second /load now would collide with that load; keep the

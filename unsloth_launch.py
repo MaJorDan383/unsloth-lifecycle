@@ -151,3 +151,52 @@ def spawn_server(home: Path, port: int, extra_env: dict | None = None) -> tuple[
         return True, ""
     except Exception as exc:  # health: allow BLE001
         return False, f"{type(exc).__name__}: {exc}"[:300]
+
+
+def find_desktop_app() -> Path | None:
+    """Locate the Unsloth Studio desktop app executable.
+
+    Checks the standard install location under %LOCALAPPDATA%. Returns None if not found.
+    """
+    if os.name != "nt":
+        return None
+    local = os.environ.get("LOCALAPPDATA", "")
+    if not local:
+        return None
+    candidate = Path(local) / "Unsloth Studio (Desktop)" / "unsloth-studio.exe"
+    return candidate if candidate.is_file() else None
+
+
+def spawn_desktop_minimized(app_path: Path) -> tuple[bool, str]:
+    """Launch the Unsloth Studio desktop app minimized (no focus steal).
+
+    Uses STARTUPINFO with SW_SHOWMINIMIZED to request a minimized window. The app may
+    still show normally if it ignores the request, but minimized windows do not steal focus.
+    Console window is suppressed with CREATE_NO_WINDOW.
+    """
+    if not app_path.is_file():
+        return False, f"desktop app not found: {app_path}"
+
+    kwargs: dict = {
+        "cwd": str(app_path.parent),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": clean_env(),
+    }
+
+    if os.name == "nt":
+        # STARTUPINFO with SW_SHOWMINIMIZED requests a minimized window.
+        # CREATE_NO_WINDOW suppresses any console window.
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_SHOWMINIMIZED  # 2 = minimized
+        kwargs["startupinfo"] = startupinfo
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    try:
+        subprocess.Popen([str(app_path)], **kwargs)
+        return True, ""
+    except Exception as exc:  # health: allow BLE001
+        return False, f"{type(exc).__name__}: {exc}"[:300]
