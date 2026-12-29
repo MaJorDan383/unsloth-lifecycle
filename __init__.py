@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 29
+MODULE_VERSION = 30
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -470,6 +470,24 @@ def _load_launcher():
         spec.loader.exec_module(mod)
         _LAUNCHER = mod
     return _LAUNCHER
+
+
+def _dashboard_api_module():
+    """Return the mounted dashboard API module, without importing a second copy.
+
+    Hermes loads plugin dashboard APIs with ``import_user_code`` under a generated module
+    name, not as ``dashboard.plugin_api``. Looking up by canonical source path preserves
+    the mounted module's watcher and state; loading by a conventional import would either
+    fail or create a disconnected second instance.
+    """
+    target = (Path(__file__).resolve().parent / "dashboard" / "plugin_api.py").resolve()
+    for module in tuple(sys.modules.values()):
+        try:
+            if Path(getattr(module, "__file__", "")).resolve() == target:
+                return module
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+    return None
 
 
 def _catalog():
@@ -1151,11 +1169,17 @@ def _schedule_prompt_load(base_url: str, key: str, model: str) -> None:
             loaded, loading = _inference_state(root, key)
             if model in loaded or model in loading:
                 return
-            # Importing the dashboard module mounts its routes and starts the config
-            # watcher; that is the same import the dashboard host already does.
-            from dashboard.plugin_api import _is_local, _warm_now
+            # Use the mounted dashboard module itself: Hermes imports it under a generated
+            # name, so ``from dashboard.plugin_api`` fails in the gateway and could create
+            # a second instance with disconnected watcher state.
+            api = _dashboard_api_module()
+            if api is None:
+                logger.debug("unsloth-lifecycle: dashboard API is not mounted; "
+                             "cannot load requested model")
+                return
+            is_local, warm_now = api._is_local, api._warm_now
 
-            if not _is_local(root, key, model):
+            if not is_local(root, key, model):
                 logger.info("unsloth-lifecycle: %s was requested but is not on disk; "
                             "not downloading", model)
                 return
@@ -1354,11 +1378,12 @@ def on_pre_api_request(**kwargs) -> None:
             if session_id:
                 _SESSIONS_USING_UNSLOTH[session_id] = True
             _trim_turn_track_locked()
-        try:
-            from dashboard.plugin_api import _write_warm_release
-            _write_warm_release()
-        except Exception:  # health: allow BLE001 -- the prompt load below is the fallback
-            pass
+        api = _dashboard_api_module()
+        if api is not None:
+            try:
+                api._write_warm_release()
+            except Exception:  # health: allow BLE001 -- signal must never fail the turn
+                pass
         if kwargs.get("retry_count") not in (0, None):
             # A retry already has a warm (or known-dead) server; do not pay for the probe.
             return

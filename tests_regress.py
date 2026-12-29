@@ -74,6 +74,8 @@ except ModuleNotFoundError:
 
 ul = _load("ul_reg", PLUGIN / "__init__.py")
 api = _load("ul_reg_api", PLUGIN / "dashboard" / "plugin_api.py")
+check("dashboard API resolver finds the already-mounted module",
+      ul._dashboard_api_module() is api)
 _real_variants = api._variants
 
 TARGET = "http://127.0.0.1:8888"
@@ -1346,23 +1348,34 @@ finally:
 _orig_ensure = ul._ensure_running
 _orig_disable = ul._disable_studio_auto_switch
 _orig_sync = ul._schedule_background_sync
+_orig_prompt_load = ul._schedule_prompt_load
+_orig_release = api._write_warm_release
 _hook_disables = []
+_releases = []
 try:
     ul._ensure_running = lambda *a, **k: True
     ul._disable_studio_auto_switch = lambda *a, **k: (_hook_disables.append(a), True)[1]
     ul._schedule_background_sync = lambda *a, **k: None
+    ul._schedule_prompt_load = lambda *a, **k: None
+    api._write_warm_release = lambda: _releases.append(1)
     ul.on_pre_api_request(provider="unsloth", base_url=TARGET_V1,
                           turn_id="t-auto", session_id="s-auto", retry_count=0)
     check("an Unsloth request turns auto-switch off",
           len(_hook_disables) == 1, str(len(_hook_disables)))
+    check("an Unsloth request signals the mounted dashboard watcher",
+          len(_releases) == 1, str(len(_releases)))
     ul.on_pre_api_request(provider="unsloth", base_url=TARGET_V1,
                           turn_id="t-auto", session_id="s-auto", retry_count=1)
     check("an Unsloth retry does not re-check auto-switch",
           len(_hook_disables) == 1, str(len(_hook_disables)))
+    check("an Unsloth retry still signals selection",
+          len(_releases) == 2, str(len(_releases)))
 finally:
     ul._ensure_running = _orig_ensure
     ul._disable_studio_auto_switch = _orig_disable
     ul._schedule_background_sync = _orig_sync
+    ul._schedule_prompt_load = _orig_prompt_load
+    api._write_warm_release = _orig_release
     ul._TURN_SAW_UNSLOTH.clear()
     ul._UNLOADED_TURNS.clear()
     ul._SESSIONS_USING_UNSLOTH.clear()
