@@ -5,8 +5,9 @@
  * model it holds. The menu has two things:
  *
  *   1. **Models** — every chat model available (declared catalogue + Studio's local
- *      inventory). Each row is a Load button: it starts Studio headlessly (--api-only) if
- *      needed and loads that model; if the weights are not on disk the row switches to a
+ *      inventory). Each row is a Load button: if Studio is not running it cold-starts the
+ *      desktop app (minimized, no focus steal) and loads that model into it, so the app can
+ *      see what is resident; if the weights are not on disk the row switches to a
  *      confirmed Load (downloads) action. The row of the model that is loaded is the
  *      Unload button instead (same spot, same
  *      row) and frees VRAM now. Spinner on the working row, plus a phase line while a

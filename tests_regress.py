@@ -424,8 +424,17 @@ api._json, api._desktop_app_pid = _orig_json, _orig_pid
 print("\n== package wiring ==")
 manifest = json.loads((PLUGIN / "dashboard" / "manifest.json").read_text(encoding="utf-8-sig"))
 check("dashboard manifest declares an api", bool(manifest.get("api")))
-check("dashboard manifest id matches the plugin folder",
-      manifest.get("name") == PLUGIN.name, f"{manifest.get('name')} vs {PLUGIN.name}")
+# The manifest id is the plugin's mount identity: it must match the id declared in
+# plugin.yaml. Comparing against the checkout folder name instead made this check
+# fail in any checkout not named "unsloth-lifecycle" (scratch clones, CI).
+_yaml_id = ""
+for _line in (PLUGIN / "plugin.yaml").read_text(encoding="utf-8").splitlines():
+    if _line.startswith("name:"):
+        _yaml_id = _line.split(":", 1)[1].strip().strip("\"'")
+        break
+check("dashboard manifest id matches the plugin.yaml id",
+      manifest.get("name") == _yaml_id == "unsloth-lifecycle",
+      f"{manifest.get('name')} vs {_yaml_id}")
 # A tab would point at a dist/index.js this plugin does not build.
 check("dashboard tab is hidden", manifest.get("tab", {}).get("hidden") is True)
 check("desktop half exists", (PLUGIN / "desktop" / "plugin.js").is_file())
@@ -510,11 +519,12 @@ check("the dashboard half has no ctx_size setting",
       "ctx_size" not in api._settings(), str(sorted(api._settings())))
 
 
-print("\n== POST /load: async accept, catalogue, headless start ==")
+print("\n== POST /load: async accept, catalogue, app start ==")
 # Studio answers /v1/chat/completions with 404 while nothing is resident, so a backend this
 # plugin started 404s every turn until a model is loaded -- and Hermes then falls back to
-# another provider, silently. /load now also STARTS the backend (--api-only, no GUI) and
-# accepts the work asynchronously, because booting Studio plus pulling a GGUF is minutes.
+# another provider, silently. /load now also STARTS the backend (desktop app minimized when
+# installed, headless --api-only only as a fallback) and accepts the work asynchronously,
+# because booting Studio plus pulling a GGUF is minutes.
 _oj2, _op2, _od2 = api._json, api._desktop_app_pid, api._default_model
 _ol2, _oc2, _osh2, _owh2 = api._launcher, api._catalogue, api._studio_home, api._wait_health
 _owr2 = api._wait_resident
@@ -624,7 +634,8 @@ try:
           r.get("ok") is True and api._busy_snapshot()["phase"] == "error"
           and "autostart" in api._busy_snapshot()["error"], str(api._busy_snapshot()))
 
-    # Backend down + start allowed: spawn headless, wait for health, THEN load.
+    # Backend down + start allowed + no desktop app: fall back to headless,
+    # wait for health, THEN load.
     spawned = {}
 
     class _FakeLaunch:
@@ -633,6 +644,14 @@ try:
         @staticmethod
         def port_open(host, port, timeout=0.35):
             return False          # nothing listening -> a spawn is legitimate
+
+        @staticmethod
+        def find_desktop_app():
+            return None           # no desktop app -> headless fallback
+
+        @staticmethod
+        def spawn_desktop_minimized(app_path):
+            raise AssertionError("desktop app must not be spawned when absent")
 
         @staticmethod
         def spawn_server(home, port, ctx_size=0, extra_env=None):
@@ -649,6 +668,46 @@ try:
           r.get("ok") is True and spawned.get("port") == 8888
           and sent.get("url", "").endswith("/api/inference/load"), str((r, spawned, sent)))
     check("the spawn is marked as starting a backend", r.get("starting_backend") is True, str(r))
+
+    # When the desktop app IS installed, the chip's Load must cold-start it
+    # (minimized) instead of the headless backend, so the model lands where the
+    # user can see it. The headless spawn_server must not be reached.
+    desktop_load = {}
+
+    class _DesktopLoadLaunch:
+        DEFAULT_PORT = 8888
+
+        @staticmethod
+        def port_open(host, port, timeout=0.35):
+            return False
+
+        @staticmethod
+        def find_desktop_app():
+            return Path("C:/fake/unsloth-studio.exe")
+
+        @staticmethod
+        def spawn_desktop_minimized(app_path):
+            desktop_load["desktop"] = str(app_path)
+            return True, ""
+
+        @staticmethod
+        def spawn_server(home, port, ctx_size=0, extra_env=None):
+            desktop_load["headless"] = True
+            return True, ""
+
+    _stub([], healthy=False, capture=sent)
+    api._launcher = lambda: _DesktopLoadLaunch
+    api._studio_home = lambda: __import__("pathlib").Path("C:/studio")
+    api._wait_health = lambda *a, **k: True
+    sent.clear()
+    r = api.load_model_route({})
+    check("chip load with the desktop app installed cold-starts it (minimized)",
+          r.get("ok") is True
+          and desktop_load.get("desktop") == str(Path("C:/fake/unsloth-studio.exe"))
+          and "headless" not in desktop_load
+          and sent.get("url", "").endswith("/api/inference/load"),
+          str((r, desktop_load, sent)))
+    api._wait_health = _owh2
 
     # A backend that will not come up is an error, not a hang and not a fake success.
     api._wait_health = lambda *a, **k: False
@@ -945,7 +1004,7 @@ try:
     check("the launcher module loads from this half",
           hasattr(_lm, "spawn_server") and hasattr(_lm, "port_open"), _lm.__name__)
     check("it is read from the plugin's own directory",
-          Path(_lm.__file__).parent.name == "unsloth-lifecycle", str(_lm.__file__))
+          Path(_lm.__file__).resolve().parent == PLUGIN.resolve(), str(_lm.__file__))
 finally:
     if _pop is not None:
         sys.modules["unsloth_lifecycle_launch"] = _pop
@@ -1380,36 +1439,101 @@ finally:
     ul._UNLOADED_TURNS.clear()
     ul._SESSIONS_USING_UNSLOTH.clear()
 
-print("\n== warm-on-select never spawns headless ==")
+print("\n== warm-on-select cold-starts the desktop app, never headless ==")
 # Picker/main-slot selections must load into the VISIBLE Studio app so the app can
-# see the model. If Studio is not running, _warm_now must NOT spawn a headless
-# --api-only instance; it must leave the pick to the user (who starts Studio). The
-# chip's Load button may cold-start headlessly, but the selection warm path may not.
+# see the model. Studio down -> cold-start the desktop app MINIMIZED (no focus
+# steal, no headless --api-only). Studio down + no desktop app -> honest error,
+# never a silent headless spawn. Studio up -> load directly.
+# The launcher is stubbed throughout: the suite must never touch the real app.
 _orig_warm = api._warm_now
 _orig_load_worker = api._load_worker
 _orig_health = api._health_ok
-_spawned = []
+_orig_launcher = api._launcher
+_orig_wait_health = api._wait_health
+_orig_write_cache = api._write_cache
+_orig_clear_stamp = api._clear_warm_stamp
+_desktop_calls = []
 _starts = []
+
+
+class _FakeDesktopLaunch:
+    DEFAULT_PORT = 8888
+
+    @staticmethod
+    def port_open(host, port, timeout=0.35):
+        return False
+
+    @staticmethod
+    def find_desktop_app():
+        return Path("C:/fake/unsloth-studio.exe")
+
+    @staticmethod
+    def spawn_desktop_minimized(app_path):
+        _desktop_calls.append(str(app_path))
+        return True, ""
+
+    @staticmethod
+    def spawn_server(home, port, ctx_size=0, extra_env=None):
+        raise AssertionError("warm must never spawn the headless backend")
+
+
+class _NoDesktopLaunch(_FakeDesktopLaunch):
+    @staticmethod
+    def find_desktop_app():
+        return None
+
+
 try:
     api._health_ok = lambda root, key: False  # Studio down
     api._load_worker = lambda root, key, model, *a, **k: (_starts.append(model) or None)
+    api._wait_health = lambda *a, **k: True
+    api._write_cache = lambda name, payload: None  # isolate from the real stamp file
+    api._clear_warm_stamp = lambda model: None
+    api._set_busy(loading=False, phase="", target="", since=0.0, error="")
+
+    # Studio down + desktop app installed: cold-start it minimized, then warm.
+    api._launcher = lambda: _FakeDesktopLaunch
     api._warm_now("Some/Model-GGUF", {"base_url": "http://127.0.0.1:8888/v1",
                                       "key_env": "", "autostart": True})
-    check("warm-on-select with Studio down never loads (no headless spawn)",
-          _starts == [], str(_starts))
+    check("warm-on-select with Studio down cold-starts the desktop app (minimized)",
+          _desktop_calls == [str(Path("C:/fake/unsloth-studio.exe"))], str(_desktop_calls))
+    check("the cold-started warm then loads the model",
+          _starts == ["Some/Model-GGUF"], str(_starts))
+
+    # Studio down + NO desktop app: honest error, and never a headless spawn.
+    _desktop_calls.clear()
+    _starts.clear()
+    api._launcher = lambda: _NoDesktopLaunch
+    api._set_busy(loading=False, phase="", target="", since=0.0, error="")
+    api._warm_now("Other/Model-GGUF", {"base_url": "http://127.0.0.1:8888/v1",
+                                       "key_env": "", "autostart": True})
+    snap = api._busy_snapshot()
+    check("warm-on-select without a desktop app errors instead of spawning headless",
+          _starts == [] and snap["phase"] == "error"
+          and "desktop app" in snap["error"], str((_starts, snap)))
+
+    # Studio up: load directly, no spawn at all.
+    _desktop_calls.clear()
+    _starts.clear()
     api._health_ok = lambda root, key: True
     api._inference_state = lambda root, key, timeout=0: ([], [])
-    api._load_worker = lambda root, key, model, *a, **k: (_starts.append(model) or None)
+    api._launcher = lambda: _FakeDesktopLaunch
     api._set_busy(loading=False, phase="", target="", since=0.0, error="")
-    api._write_cache = lambda name, payload: None  # isolate from real stamp file
     api._warm_now("Some/Model-GGUF", {"base_url": "http://127.0.0.1:8888/v1",
                                       "key_env": "", "autostart": True})
     check("warm-on-select with Studio up loads the model",
           _starts == ["Some/Model-GGUF"], str(_starts))
+    check("warm-on-select with Studio up never spawns anything",
+          _desktop_calls == [], str(_desktop_calls))
 finally:
     api._warm_now = _orig_warm
     api._load_worker = _orig_load_worker
     api._health_ok = _orig_health
+    api._launcher = _orig_launcher
+    api._wait_health = _orig_wait_health
+    api._write_cache = _orig_write_cache
+    api._clear_warm_stamp = _orig_clear_stamp
+    api._set_busy(loading=False, phase="", target="", since=0.0, error="")
 
 print()
 if fails:

@@ -13,7 +13,7 @@ Routes
 - ``GET  /status``   backend liveness, resident model(s), app ownership, settings
 - ``POST /unload``   free VRAM now (refused while the desktop app owns the backend)
 - ``POST /settings`` toggle ``unload_on_switch``
-- ``POST /load``     load a chosen model (starts Studio headlessly first if needed)
+- ``POST /load``     load a chosen model (cold-starts the Studio app first if needed)
 
 Warm on select: a background thread watches ``config.yaml``'s (mtime, size) and, when the
 main model assignment changes to an Unsloth model, runs the same load path without
@@ -1197,11 +1197,11 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool,
                           error="backend is not running and autostart is off")
                 return
             _set_busy(phase="starting")
-            home = _studio_home()
-            if home is None:
-                _set_busy(loading=False, phase="error",
-                          error="could not find the Unsloth Studio install")
-                return
+            # Prefer the visible desktop app (minimized, no focus steal) so the chip's
+            # Load lands where the user can see it -- same rule as warm-on-pick. The
+            # headless --api-only backend is only the fallback for installs that do
+            # not have the desktop app at all.
+            launcher = _launcher()
             parsed = urllib.parse.urlparse(root)
             # The port is the one Hermes will talk to. Reading it off the launcher module
             # added an attribute lookup that could fail; the URL is the actual source of truth.
@@ -1209,8 +1209,17 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool,
             # Never spawn a duplicate: something may already hold the port and be booting,
             # and Studio's --api-only does not abort on an existing instance -- it silently
             # binds 8889 and Hermes never talks to it.
-            if not _launcher().port_open(parsed.hostname or "127.0.0.1", port):
-                ok, err = _launcher().spawn_server(home, port)
+            if not launcher.port_open(parsed.hostname or "127.0.0.1", port):
+                desktop_app = launcher.find_desktop_app()
+                if desktop_app:
+                    ok, err = launcher.spawn_desktop_minimized(desktop_app)
+                else:
+                    home = _studio_home()
+                    if home is None:
+                        _set_busy(loading=False, phase="error",
+                                  error="could not find the Unsloth Studio install")
+                        return
+                    ok, err = launcher.spawn_server(home, port)
                 if not ok:
                     _set_busy(loading=False, phase="error", error=f"could not start: {err}")
                     return
@@ -1347,12 +1356,15 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool,
 
 @router.post("/load")
 def load_model_route(payload: dict) -> Any:
-    """Load a chosen catalogue model, starting the backend headlessly first if needed.
+    """Load a chosen catalogue model, starting the backend first if needed.
 
     Two things this exists for. Studio answers ``/v1/chat/completions`` with 404 while
     nothing is resident, so a backend this plugin started 404s every turn until a model is
     loaded. And the user should be able to go from "Unsloth is not even running" to "my
-    model is resident" with one click, without the GUI app: the spawn is ``--api-only``.
+    model is resident" with one click. The start prefers the visible desktop app
+    (minimized, no focus steal) so the model lands where the user can see it; the
+    headless ``--api-only`` backend is only the fallback when the desktop app is not
+    installed.
 
     Loading stays a deliberate action -- grabbing VRAM on a guess is the user's call -- but
     it is additive and safe even when the desktop app owns the backend, so there is no
