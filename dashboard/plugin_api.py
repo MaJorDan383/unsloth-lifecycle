@@ -1498,6 +1498,34 @@ _WARM_WATCH_LOCK = threading.Lock()
 _WARM_WATCH_STARTED = False
 _WARM_PENDING: dict = {}
 _WARM_SELF = sys.modules.get(__name__)
+_WARM_RELEASE_LOCK = threading.Lock()
+_WARM_RELEASE = {"at": 0.0, "seq": 0}
+
+
+def _write_warm_release() -> None:
+    """Signal (from the agent half) that a session picked an Unsloth model.
+
+    The picker's model list is rebuilt from the synced provider catalog on every open,
+    and a pick only lands in a live session's in-memory ``model_override`` -- Hermes
+    persists no pick event a plugin can watch. So the agent half, which does see the
+    pick (``pre_api_request`` carries the picked model), writes this one-line stamp;
+    the watcher re-reads the config on the next tick and arms the same warm/queue
+    path as a main-slot pick. The config is re-read rather than passed across
+    because the session's pick and the main slot are separate records: whichever one
+    the config actually holds for the Unsloth provider wins, so the warm target is
+    always what Hermes serves next, never a stale in-memory pick.
+    """
+    global _WARM_RELEASE
+    with _WARM_RELEASE_LOCK:
+        _WARM_RELEASE["at"] = time.time()
+        _WARM_RELEASE["seq"] = int(_WARM_RELEASE.get("seq") or 0) + 1
+
+
+def _warm_release() -> tuple:
+    """``(at, seq)`` of the last session-pick signal, for the watcher loop."""
+    with _WARM_RELEASE_LOCK:
+        return (float(_WARM_RELEASE.get("at") or 0.0),
+                int(_WARM_RELEASE.get("seq") or 0))
 
 
 def _config_path() -> Path:
@@ -1613,7 +1641,9 @@ def _warm_now(model: str, settings: dict) -> None:
     """
     try:
         root = _api_root(str(settings["base_url"]))
-        key = _api_key(str(settings["key_env"]))
+        # A caller that already resolved the key (the prompt hook) passes it directly.
+        # Looking it up again from an empty key_env would miss the credential.
+        key = str(settings.get("_api_key") or "") or _api_key(str(settings["key_env"]))
         now = time.time()
         studio_up = _health_ok(root, key)
         loaded, loading = _inference_state(root, key) if studio_up else ([], [])
@@ -1682,6 +1712,8 @@ def _warm_watch_loop() -> None:
     last_sig = None
     assignment = None
     picked = ""
+    release_at = 0.0
+    release_seq = 0
     while True:
         try:
             if sys.modules.get(__name__) is not _WARM_SELF:
@@ -1690,6 +1722,15 @@ def _warm_watch_loop() -> None:
                 st = path.stat()
                 sig = (st.st_mtime_ns, st.st_size)
             except OSError:
+                rel_at, rel_seq = _warm_release()
+                # A session picked an Unsloth model: it rides in as a per-session
+                # override and never writes config.yaml, so the stat below would
+                # see no change. Re-baseline so the next config read arms the
+                # same warm/queue path as a main-slot pick.
+                if rel_seq > release_seq:
+                    release_at, release_seq = rel_at, rel_seq
+                    last_sig = None
+                    picked = ""
                 time.sleep(_WARM_WATCH_S)
                 continue
             if sig != last_sig:
@@ -1711,6 +1752,15 @@ def _warm_watch_loop() -> None:
                                 _warm_now(target, settings)
                         elif target != picked:
                             picked = target
+            # A session pick re-reads the config on its own release tick; if the main
+            # slot meanwhile moved away from the provider, a pick queued while it was
+            # on Unsloth must not outlive that switch.
+            rel_at, rel_seq = _warm_release()
+            if rel_seq > release_seq:
+                release_at, release_seq = rel_at, rel_seq
+                queued = str(_WARM_PENDING.get("target") or "")
+                if queued and queued != picked:
+                    _WARM_PENDING.clear()
             # If a pick arrived while an older model was still loading, warm the pick as soon
             # as that load settles -- the model chosen for main wins over the last load.
             queued = str(_WARM_PENDING.get("target") or "")

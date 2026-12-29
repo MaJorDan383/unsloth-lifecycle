@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 27
+MODULE_VERSION = 29
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -95,6 +95,10 @@ _UNLOADED_TURNS: dict[str, bool] = {}
 # its provider must not evict the model the Unsloth session is still using.
 _SESSIONS_USING_UNSLOTH: dict[str, bool] = {}
 _MAX_TURN_TRACK = 128
+# One prompt-driven load at a time. The hook itself must return immediately (it is
+# abandoned at plugins.hook_callback_timeout), so the load runs on a daemon thread and
+# this flag keeps a burst of requests from starting a second load of the same model.
+_PROMPT_LOAD_IN_FLIGHT = False
 
 # Toolhelp process walk constants. A module-level struct (not a per-call one) so the
 # lookup stays allocation-free; defined only on Windows, where it is used.
@@ -1113,6 +1117,75 @@ def _disable_studio_auto_switch(base_url: str, key: str) -> bool:
         return False
 
 
+def _schedule_prompt_load(base_url: str, key: str, model: str) -> None:
+    """Load the model a live Unsloth request just named, off the hook thread.
+
+    A picker choice is session-scoped by default and never writes ``config.yaml``, so the
+    config watcher cannot see it. The request itself is the selection: it names the model
+    and is about to be sent to Studio. Studio auto-switch is off (so an unloaded model
+    does not come back on its own), which means nothing else loads this model — this does.
+
+    The load is the same path the config watcher uses (no download, local weights only).
+    A model that is already resident, already loading, or not on disk is left alone, and a
+    second request while a load is running does not start another one. The in-flight flag
+    is claimed only once a load is actually needed, so a request for a model that is
+    already resident returns without blocking the next one.
+    """
+    global _PROMPT_LOAD_IN_FLIGHT
+    model = (model or "").strip()
+    if not model:
+        return
+
+    def _run() -> None:
+        global _PROMPT_LOAD_IN_FLIGHT
+        claimed = False
+        try:
+            with _STATE_LOCK:
+                if _PROMPT_LOAD_IN_FLIGHT:
+                    return
+                _PROMPT_LOAD_IN_FLIGHT = True
+                claimed = True
+            root = _api_root(base_url)
+            if not _health_ok(root, key, PROBE_TIMEOUT_S):
+                return
+            loaded, loading = _inference_state(root, key)
+            if model in loaded or model in loading:
+                return
+            # Importing the dashboard module mounts its routes and starts the config
+            # watcher; that is the same import the dashboard host already does.
+            from dashboard.plugin_api import _is_local, _warm_now
+
+            if not _is_local(root, key, model):
+                logger.info("unsloth-lifecycle: %s was requested but is not on disk; "
+                            "not downloading", model)
+                return
+            logger.info("unsloth-lifecycle: Unsloth request for %s -> loading it", model)
+            _warm_now(model, {"base_url": base_url, "key_env": "", "autostart": True,
+                              "_api_key": key})
+            # _warm_now returns as soon as its worker thread starts. Hold the flag until
+            # the model is resident (or the load has clearly stopped) so a burst of
+            # requests cannot start a second load of the same model.
+            deadline = time.monotonic() + 600.0
+            while time.monotonic() < deadline:
+                loaded, loading = _inference_state(root, key)
+                if model in loaded:
+                    return
+                if not loading:
+                    return
+                time.sleep(1.5)
+        except Exception:  # health: allow BLE001 -- a prompt must never fail the turn
+            logger.warning("unsloth-lifecycle: prompt load of %s failed", model, exc_info=True)
+        finally:
+            if claimed:
+                with _STATE_LOCK:
+                    _PROMPT_LOAD_IN_FLIGHT = False
+
+    try:
+        threading.Thread(target=_run, name="unsloth-lifecycle-prompt-load", daemon=True).start()
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: could not schedule prompt load", exc_info=True)
+
+
 def _schedule_unload(base_url: str, key: str) -> None:
     """Coalesced background unload, off the turn path."""
     global _UNLOAD_IN_FLIGHT
@@ -1267,6 +1340,13 @@ def on_pre_api_request(**kwargs) -> None:
             return
 
         # This turn is using Unsloth: remember it even on retries, then proceed as before.
+        # This request IS the pick event for a session-scoped selection: the picker's
+        # composer pick rides in as a per-session model_override and never writes
+        # config.yaml, so the dashboard watcher cannot see it. Writing the release
+        # signal makes that watcher re-read the config on its next tick and arm the
+        # same warm/queue path as a main-slot pick. (The prompt-load below is the
+        # same protection for a pick that outlives the watcher -- e.g. the
+        # dashboard module not mounted in this process.)
         with _STATE_LOCK:
             if turn_id:
                 _TURN_SAW_UNSLOTH[turn_id] = True
@@ -1274,6 +1354,11 @@ def on_pre_api_request(**kwargs) -> None:
             if session_id:
                 _SESSIONS_USING_UNSLOTH[session_id] = True
             _trim_turn_track_locked()
+        try:
+            from dashboard.plugin_api import _write_warm_release
+            _write_warm_release()
+        except Exception:  # health: allow BLE001 -- the prompt load below is the fallback
+            pass
         if kwargs.get("retry_count") not in (0, None):
             # A retry already has a warm (or known-dead) server; do not pay for the probe.
             return
@@ -1285,6 +1370,12 @@ def on_pre_api_request(**kwargs) -> None:
         # in another session as soon as that session sends a prompt — even after the model
         # was explicitly unloaded. Only an active selection may load it.
         _disable_studio_auto_switch(base_url, key)
+        # The request names the model the user just picked. A session-scoped pick never
+        # writes config.yaml, so the config watcher cannot see it; this request is the
+        # selection. Studio auto-switch is off, so without this the request hits an empty
+        # Studio and 404s. The load runs off this thread (the hook is abandoned at the
+        # hook timeout) and only when the model is not already resident.
+        _schedule_prompt_load(base_url, key, str(kwargs.get("model") or ""))
 
         if settings.get("sync_models") is not False:
             # OFF the turn path on purpose. A cold ``/v1/models`` measured 43s here (5s warm,
