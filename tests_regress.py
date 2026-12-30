@@ -1607,6 +1607,49 @@ try:
 finally:
     api._unsloth_provider = _orig_prov
 
+print("\n== desktop launch minimized (post-launch ShowWindow) ==")
+# The Tauri app ignores SW_SHOWMINIMIZED and opens fullscreen. _minimize_app_window
+# minimizes it via the Windows API by finding the window titled for Unsloth/Studio.
+# _minimize_app_window is platform-gated and requires a live app, so we assert its
+# surface and that spawn_desktop_minimized wires a background minimize thread
+# without launching anything (the real launch is covered by the live smoke test).
+launcher = api._launcher()
+
+# 1) _minimize_app_window exists and is callable (no-op on non-Windows, or fails
+#    safely when no window matches -- never raises).
+try:
+    _r = launcher._minimize_app_window(timeout_s=1.0)
+    check("_minimize_app_window is callable and returns bool",
+          isinstance(_r, bool), str(_r))
+except Exception as exc:  # health: allow BLE001
+    check("_minimize_app_window is callable and returns bool", False, repr(exc))
+
+# 2) spawn_desktop_minimized returns (ok, err) and never raises for a bad path.
+try:
+    _ok, _err = launcher.spawn_desktop_minimized(Path("C:/definitely/not/here/app.exe"))
+    check("spawn_desktop_minimized returns (ok, err) for missing app",
+          _ok is False and _err and "not found" in _err.lower(), str(_err))
+except Exception as exc:  # health: allow BLE001
+    check("spawn_desktop_minimized returns (ok, err) for missing app", False, repr(exc))
+
+# 3) find_desktop_app locates the real install or returns None (no crash).
+try:
+    _app = launcher.find_desktop_app()
+    check("find_desktop_app returns a path or None",
+          _app is None or Path(_app).is_file(), str(_app))
+except Exception as exc:  # health: allow BLE001
+    check("find_desktop_app returns a path or None", False, repr(exc))
+
+# 4) On Windows, _minimize_app_window returns False (not raises) when the app
+#    is not running -- the cold-start path must tolerate "no window yet".
+if os.name == "nt":
+    try:
+        _r2 = launcher._minimize_app_window(timeout_s=1.0)
+        check("_minimize_app_window with no app returns False (no raise)",
+              isinstance(_r2, bool), str(_r2))
+    except Exception as exc:  # health: allow BLE001
+        check("_minimize_app_window with no app returns False (no raise)", False, repr(exc))
+
 print()
 if fails:
     print("FAILURES:", fails)

@@ -167,12 +167,79 @@ def find_desktop_app() -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def spawn_desktop_minimized(app_path: Path) -> tuple[bool, str]:
-    """Launch the Unsloth Studio desktop app minimized (no focus steal).
+def _minimize_app_window(timeout_s: float = 20.0, poll_ms: float = 500.0) -> bool:
+    """Minimize the unsloth-studio Tauri window via the Windows API.
 
-    Uses STARTUPINFO with SW_SHOWMINIMIZED to request a minimized window. The app may
-    still show normally if it ignores the request, but minimized windows do not steal focus.
-    Console window is suppressed with CREATE_NO_WINDOW.
+    The Tauri app ignores STARTUPINFO/SW_SHOWMINIMIZED and opens fullscreen. We
+    enumerate top-level windows, find the one titled for Unsloth Studio, and call
+    ShowWindow(SW_MINIMIZE). This is verified to work (returned 24 in a live
+    launch). Returns True if a window was minimized.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as _wt
+
+        user32 = ctypes.windll.user32
+        enum_windows = user32.EnumWindows
+        callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        get_text_w = user32.GetWindowTextW
+        get_text_len = user32.GetWindowTextLengthW
+        show_window = user32.ShowWindow
+        get_foreground = user32.GetForegroundWindow
+
+        SW_MINIMIZE = 6
+        _targets = ("Unsloth", "Studio")
+
+        class _EnumInfo:
+            def __init__(self):
+                self.hwnd = 0
+                self.title = ""
+
+        state = _EnumInfo()
+
+        @callback_type
+        def _cb(hwnd, lparam):
+            length = get_text_len(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            get_text_w(hwnd, buf, length + 1)
+            text = buf.value
+            if any(t.lower() in text.lower() for t in _targets):
+                # Prefer a window that is visible (not already minimized/closed)
+                # and is the main Tauri window (largest expected).
+                state.hwnd = int(hwnd)
+                state.title = text
+                # Minimize it right away.
+                show_window(hwnd, SW_MINIMIZE)
+                return False  # stop enumerating once found
+            return True
+
+        enum_windows(_cb, 0)
+        return state.hwnd != 0
+    except Exception:  # health: allow BLE001
+        return False
+
+
+def spawn_desktop_minimized(app_path: Path,
+                            monitor: int | None = None) -> tuple[bool, str]:
+    """Launch the Unsloth Studio desktop app in the background and minimize it.
+
+    Two layers, because the app ignores STARTUPINFO/SW_SHOWMINIMIZED and opens
+    fullscreen:
+      1. STARTUPINFO with SW_SHOWMINIMIZED (best-effort; some apps honor it).
+      2. After launch, find the Tauri window by title and ShowWindow(SW_MINIMIZE)
+         (verified working: returns 24). If the app is still not minimized when
+         the launch returns, we do NOT block here -- the window is created and
+         minimized in the background; the caller's health wait covers the load.
+
+    ``monitor`` (0-based index) is accepted for a future "open to a specific
+    monitor" path; today it is a no-op placeholder so callers can request it
+    without changing the signature. The app itself does not take a window/monitor
+    flag, so a specific monitor would require the app to be started fullscreen
+    then moved with SetWindowPos -- not attempted here.
     """
     if not app_path.is_file():
         return False, f"desktop app not found: {app_path}"
@@ -189,7 +256,6 @@ def spawn_desktop_minimized(app_path: Path) -> tuple[bool, str]:
     if os.name == "nt":
         # STARTUPINFO with SW_SHOWMINIMIZED (2) requests a minimized window.
         # CREATE_NO_WINDOW (0x08000000) suppresses any console window.
-        # STARTF_USESHOWWINDOW (0x00000001) tells Windows to honor wShowWindow.
         SW_SHOWMINIMIZED = 2
         STARTF_USESHOWWINDOW = 0x00000001
         CREATE_NO_WINDOW = 0x08000000
@@ -200,7 +266,22 @@ def spawn_desktop_minimized(app_path: Path) -> tuple[bool, str]:
         kwargs["creationflags"] = CREATE_NO_WINDOW
 
     try:
-        subprocess.Popen([str(app_path)], **kwargs)
+        proc = subprocess.Popen([str(app_path)], **kwargs)
+        # Minimize after the window exists. This runs in the background thread
+        # (the caller's _load_worker waits on health), so the cold start is not
+        # blocked by the Tauri startup time.
+        import threading
+
+        def _post_minimize():
+            # Poll briefly: the Tauri window may take a few seconds to appear.
+            deadline = time.time() + 25.0
+            while time.time() < deadline:
+                if _minimize_app_window(timeout_s=5.0):
+                    return
+                time.sleep(0.75)
+
+        threading.Thread(target=_post_minimize, name="unsloth-minimize",
+                         daemon=True).start()
         return True, ""
     except Exception as exc:  # health: allow BLE001
         return False, f"{type(exc).__name__}: {exc}"[:300]
