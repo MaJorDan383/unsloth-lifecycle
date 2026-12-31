@@ -133,16 +133,15 @@ def _settings() -> dict:
                             explicit_endpoint = True
                         elif key == "key_env":
                             explicit_key = True
-            if "unload_on_switch" in user:
-                out["unload_on_switch"] = _as_bool(user["unload_on_switch"], True)
             if "autostart" in user:
                 out["autostart"] = _as_bool(user["autostart"], True)
             if user.get("studio_home"):
                 out["studio_home"] = str(user["studio_home"])
         override = _read_json_file(_PLUGIN_DIR / _OVERRIDE_NAME)
-        for flag in ("unload_on_switch", "autostart"):
-            if flag in override:
-                out[flag] = _as_bool(override[flag], out[flag])
+        if "autostart" in override:
+            # unload_on_switch is intentionally NOT read here: it is a constant
+            # behavior, so a stale override value cannot disable the unload-on-switch.
+            out["autostart"] = _as_bool(override["autostart"], out["autostart"])
         # The provider block supplies the endpoint when the plugin setting did not name
         # one. An explicit plugin base_url/key_env stays authoritative, matching the
         # agent half.
@@ -687,7 +686,9 @@ def status() -> dict:
         # unload on a provider switch stays gated -- see _schedule_unload in the agent half, which
         # must not interrupt the app unprompted.
         "can_unload": bool(up and loaded),
-        "unload_on_switch": bool(settings["unload_on_switch"]),
+        # Fixed behavior: always on. Exposed as a constant so the chip does not
+        # render a toggle for it (the menu no longer offers one either).
+        "unload_on_switch": True,
         # What Hermes will actually request. The chip uses this to enable "Load" when the
         # resident model is a DIFFERENT one, which is the common case (Studio keeps whatever
         # was last picked) and used to leave the button permanently dead.
@@ -776,7 +777,10 @@ def unload(body: _UnloadBody | None = None) -> Any:
             "app_owned": bool(app_pid)}
 
 
-_TOGGLE_KEYS = ("unload_on_switch", "autostart")
+# The chip toggles autostart only. unload_on_switch is a fixed behavior (see
+# on_pre_api_request in __init__.py) and is NOT configurable from the chip -- it was
+# removed to stop the menu from offering a toggle for something that must stay on.
+_TOGGLE_KEYS = ("autostart",)
 
 
 def _hermes_home() -> Path:
