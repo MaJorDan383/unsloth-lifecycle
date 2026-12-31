@@ -19,7 +19,7 @@
  * frees the VRAM at the moment the user switches, or loads the model ahead of the turn.
  *
  * Data: GET /api/plugins/unsloth-lifecycle/status (dashboard half reads Studio directly).
- * POST /load, POST /unload free/claim VRAM; POST /settings toggles unload_on_switch.
+ * POST /load, POST /unload free/claim VRAM; POST /settings toggles autostart.
  *
  * Plain ESM, loaded uncompiled — UI is jsx() calls, not JSX syntax.
  *
@@ -129,7 +129,6 @@ function UnslothChip({ ctx }) {
   // Hermes keeps requesting providers.unsloth.model even when Studio holds something
   // else; "resident" therefore means the model Hermes will ask for is the one loaded.
   const wantModel = state.default_model || state.configured_model || ''
-  const onSwitch = state.unload_on_switch !== false
 
   // Default target for a bare load (the progress line names it before the server reports
   // busy.target); each model row passes its own id instead.
@@ -216,13 +215,6 @@ function UnslothChip({ ctx }) {
       })
   }
 
-  const save = (value) => {
-    ctx
-      .rest('/settings', { method: 'POST', body: { unload_on_switch: value } })
-      .then(() => status.refetch())
-      .catch(() => {})
-  }
-
   // No separate Load/Unload control: each model row carries its own action -- Load, or
   // Unload for the model that is loaded. Only the progress line is global (one load or one
   // unload runs at a time).
@@ -306,14 +298,6 @@ function UnslothChip({ ctx }) {
           !(state.models || []).length
             ? jsx('div', { className: NOTE, children: 'No models found.' })
             : null,
-          jsx(DropdownMenuSeparator, {}),
-          jsx(DropdownMenuItem, {
-            onSelect: () => save(!onSwitch),
-            children: [
-              jsx(Codicon, { name: onSwitch ? 'check' : 'blank', className: 'mr-2 text-xs' }),
-              'Unload when a turn uses another provider'
-            ]
-          }),
           progressNote ? jsx('div', { className: NOTE, children: progressNote }) : null,
           notice ? jsx('div', { className: NOTE, children: notice }) : null,
           !notice && serverBusy.phase === 'error' && serverBusy.error
