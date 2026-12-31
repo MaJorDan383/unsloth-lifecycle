@@ -16,10 +16,53 @@ from __future__ import annotations
 import os
 import socket
 import subprocess
+import threading
 from pathlib import Path
 
 #: Studio's own default API port; only used when the base URL names none.
 DEFAULT_PORT = 8888
+
+# Duplicate-instance prevention: only one process should spawn Studio at a time.
+# Hermes runs in one process; two threads (warm / chip-load / prompt) could all
+# see port_open()==False during the brief app startup window and each spawn a
+# duplicate. Guard with an in-flight flag checked before every spawn.
+_APP_STARTING = False
+_APP_STARTING_LOCK = threading.Lock()
+
+
+def _desktop_app_running() -> bool:
+    """True if the unsloth-studio.exe process is already running, by process table.
+
+    Cheaper than port_open (no socket wait) and catches a running app before its
+    API port binds. Used as a fast-fail guard so we never spawn a second instance.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap == wintypes.HANDLE(-1).value or not snap:
+            return False
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if entry.szExeFile.lower() == _DESKTOP_APP_EXE:
+                    return True
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:  # health: allow BLE001
+        pass
+    return False
 
 
 def launcher_argv(home: Path, port: int) -> list[str] | None:
@@ -235,14 +278,25 @@ def spawn_desktop_minimized(app_path: Path,
          the launch returns, we do NOT block here -- the window is created and
          minimized in the background; the caller's health wait covers the load.
 
-    ``monitor`` (0-based index) is accepted for a future "open to a specific
-    monitor" path; today it is a no-op placeholder so callers can request it
-    without changing the signature. The app itself does not take a window/monitor
-    flag, so a specific monitor would require the app to be started fullscreen
-    then moved with SetWindowPos -- not attempted here.
+    ``monitor`` (0-based index) is a no-op placeholder for a future "open to a
+    specific monitor" path. The Tauri app does not accept a window/panel/monitor
+    CLI flag, so opening to a specific panel (e.g. "Monitor") is not possible
+    without app-side changes. A workaround would be to launch fullscreen then
+    move the window with SetWindowPos, but that would require additional API
+    calls and timing -- not attempted here.
     """
     if not app_path.is_file():
         return False, f"desktop app not found: {app_path}"
+
+    # Duplicate guard: never spawn a second Studio instance. (The path check is
+    # before the guard so a bad path never latches _APP_STARTING.)
+    global _APP_STARTING
+    with _APP_STARTING_LOCK:
+        if _APP_STARTING:
+            return False, "Studio start already in flight"
+        if _desktop_app_running():
+            return False, "Studio desktop app already running"
+        _APP_STARTING = True
 
     kwargs: dict = {
         "cwd": str(app_path.parent),
@@ -285,3 +339,6 @@ def spawn_desktop_minimized(app_path: Path,
         return True, ""
     except Exception as exc:  # health: allow BLE001
         return False, f"{type(exc).__name__}: {exc}"[:300]
+    finally:
+        with _APP_STARTING_LOCK:
+            _APP_STARTING = False

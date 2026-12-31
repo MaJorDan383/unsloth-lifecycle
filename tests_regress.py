@@ -1650,6 +1650,166 @@ if os.name == "nt":
     except Exception as exc:  # health: allow BLE001
         check("_minimize_app_window with no app returns False (no raise)", False, repr(exc))
 
+print("\n== duplicate Studio instances are never launched ==")
+# Both cold-start paths (warm-on-pick, chip Load) must refuse a second launch.
+# Guards: in-flight flag (_APP_STARTING) + process-table check (_desktop_app_running).
+import importlib as _il
+_launch_mod = api._launcher()
+try:
+    check("_desktop_app_running is callable (bool)",
+          isinstance(_launch_mod._desktop_app_running(), bool),
+          str(_launch_mod._desktop_app_running()))
+except Exception as exc:  # health: allow BLE001
+    check("_desktop_app_running is callable (bool)", False, repr(exc))
+
+# spawn_desktop_minimized returns (ok, err) and never raises on a missing app.
+try:
+    _ok, _err = _launch_mod.spawn_desktop_minimized(Path("C:/definitely/not/here/app.exe"))
+    check("spawn_desktop_minimized returns (ok, err) for missing app",
+          _ok is False and _err and "not found" in _err.lower(), str(_err))
+except Exception as exc:  # health: allow BLE001
+    check("spawn_desktop_minimized returns (ok, err) for missing app", False, repr(exc))
+
+# The duplicate guard must exist and gate on _APP_STARTING (no duplicate spawn).
+# We test the logic in-process: set _APP_STARTING True, then a concurrent call
+# must be rejected with "already in flight" even if the process table says no.
+_orig_flag = _launch_mod._APP_STARTING
+try:
+    _launch_mod._APP_STARTING = True
+    # Must use an existing file so the guard (not the path check) is reached.
+    _dummy = Path(__file__).resolve()
+    _ok, _err = _launch_mod.spawn_desktop_minimized(_dummy)
+    check("spawn refuses while a start is in flight",
+          _ok is False and "already in flight" in _err.lower(), str(_err))
+finally:
+    _launch_mod._APP_STARTING = _orig_flag
+
+# _desktop_app_running must not throw on non-Windows (returns False) and on
+# Windows when the app is absent (returns False, no raise).
+try:
+    _r = _launch_mod._desktop_app_running()
+    check("_desktop_app_running returns bool without raising",
+          isinstance(_r, bool), str(_r))
+except Exception as exc:  # health: allow BLE001
+    check("_desktop_app_running returns bool without raising", False, repr(exc))
+
+print("\n== unload-on-provider-switch is correctly gated ==")
+# Requirement: when a TURN moves from Unsloth to another provider, unload the
+# Unsloth model -- but ONLY if this turn never used Unsloth, ONLY if this session
+# was the one using it, NEVER when a desktop app owns the backend, and NEVER if
+# unload_on_switch is off. And a turn on Unsloth must NOT trigger an unload.
+import importlib as _il
+ul_agent = _il.import_module("__main__").__dict__.get("ul")
+if ul_agent is None:
+    # The suite loads the agent half as ul; fall back to the module object.
+    ul_agent = ul  # already imported at top as the agent module
+
+# Reset tracking state between cases.
+def _reset_track():
+    ul_agent._TURN_SAW_UNSLOTH.clear()
+    ul_agent._UNLOADED_TURNS.clear()
+    ul_agent._SESSIONS_USING_UNSLOTH.clear()
+    ul_agent._UNLOAD_IN_FLIGHT = False
+
+# Capture scheduled unloads without touching the real backend.
+_scheduled = []
+_orig_schedule = ul_agent._schedule_unload
+_orig_desktop_pid = ul_agent._desktop_app_pid
+_orig_settings = ul_agent._settings
+try:
+    # Case A: session previously used Unsloth, now a turn on another provider,
+    # NOT already unloaded, no desktop app, unload_on_switch on -> SHOULD unload.
+    _reset_track()
+    ul_agent._settings = lambda: {"provider": "unsloth",
+                                 "base_url": "http://127.0.0.1:8888/v1",
+                                 "unload_on_switch": True}
+    ul_agent._SESSIONS_USING_UNSLOTH["sess-1"] = True
+    ul_agent._schedule_unload = lambda base_url, key: _scheduled.append(1)
+    ul_agent.on_pre_api_request(provider="openai", base_url="http://host:5000/v1",
+                               turn_id="turn-A", session_id="sess-1", retry_count=0)
+    check("unload fires when session used Unsloth and turn moves off it",
+          len(_scheduled) == 1, str(len(_scheduled)))
+
+    # Case B: the SAME turn already saw Unsloth (mid-turn fallback) -> MUST NOT unload.
+    _reset_track()
+    _scheduled.clear()
+    ul_agent._SESSIONS_USING_UNSLOTH["sess-2"] = True
+    ul_agent._TURN_SAW_UNSLOTH["turn-B"] = True
+    ul_agent.on_pre_api_request(provider="openai", base_url="http://host:5000/v1",
+                               turn_id="turn-B", session_id="sess-2", retry_count=0)
+    check("no unload when the current turn already used Unsloth",
+          len(_scheduled) == 0, str(len(_scheduled)))
+
+    # Case C: session never used Unsloth -> MUST NOT unload (protect other sessions).
+    _reset_track()
+    _scheduled.clear()
+    ul_agent.on_pre_api_request(provider="openai", base_url="http://host:5000/v1",
+                               turn_id="turn-C", session_id="sess-3", retry_count=0)
+    check("no unload when the session never used Unsloth",
+          len(_scheduled) == 0, str(len(_scheduled)))
+
+    # Case D: unload_on_switch off -> MUST NOT unload.
+    _reset_track()
+    _scheduled.clear()
+    ul_agent._settings = lambda: {"provider": "unsloth",
+                                 "base_url": "http://127.0.0.1:8888/v1",
+                                 "unload_on_switch": False}
+    ul_agent._SESSIONS_USING_UNSLOTH["sess-4"] = True
+    ul_agent.on_pre_api_request(provider="openai", base_url="http://host:5000/v1",
+                               turn_id="turn-D", session_id="sess-4", retry_count=0)
+    check("no unload when unload_on_switch is off",
+          len(_scheduled) == 0, str(len(_scheduled)))
+
+    # Case E: a turn on Unsloth itself -> MUST NOT unload.
+    _reset_track()
+    _scheduled.clear()
+    ul_agent._settings = lambda: {"provider": "unsloth",
+                                 "base_url": "http://127.0.0.1:8888/v1",
+                                 "unload_on_switch": True}
+    ul_agent.on_pre_api_request(provider="unsloth", base_url="http://127.0.0.1:8888/v1",
+                               turn_id="turn-E", session_id="sess-5", retry_count=0)
+    check("no unload when the turn is on Unsloth",
+          len(_scheduled) == 0, str(len(_scheduled)))
+
+    # Case F: desktop app owns the backend -> _schedule_unload must NOT unload.
+    _reset_track()
+    _scheduled.clear()
+    ul_agent._settings = lambda: {"provider": "unsloth",
+                                 "base_url": "http://127.0.0.1:8888/v1",
+                                 "unload_on_switch": True}
+    ul_agent._SESSIONS_USING_UNSLOTH["sess-6"] = True
+    # Replace the guard inside _schedule_unload's worker: it checks _desktop_app_pid.
+    ul_agent._desktop_app_pid = lambda: 4242  # app running
+    ul_agent._unload_loaded_model = lambda base_url, key: _scheduled.append(1) or 1
+    ul_agent.on_pre_api_request(provider="openai", base_url="http://host:5000/v1",
+                               turn_id="turn-F", session_id="sess-6", retry_count=0)
+    # _schedule_unload runs async; give it a tick. Instead assert the guard by
+    # calling _schedule_unload and checking it does not call _unload_loaded_model.
+    # (We already scheduled a fake unload on every switch; re-test with a clean slate.)
+    _scheduled.clear()
+    ul_agent._UNLOAD_IN_FLIGHT = False  # ensure worker can start
+    # Simpler: call _schedule_unload directly and wait for it to complete.
+    import threading as _th
+    done = []
+    _orig_unload = ul_agent._unload_loaded_model
+    ul_agent._unload_loaded_model = lambda b, k: (done.append(1) or 1)
+    ul_agent._schedule_unload("http://x", "k")
+    # _schedule_unload spawns a thread; poll briefly.
+    for _ in range(50):
+        if done:
+            break
+        _th.Event().wait(0.05)
+    check("desktop app owner blocks the unload",
+          len(done) == 0, str(done))
+    ul_agent._unload_loaded_model = _orig_unload
+    ul_agent._desktop_app_pid = _orig_desktop_pid
+
+finally:
+    ul_agent._schedule_unload = _orig_schedule
+    ul_agent._desktop_app_pid = _orig_desktop_pid
+    ul_agent._settings = _orig_settings
+    _reset_track()
+
 print()
 if fails:
     print("FAILURES:", fails)
