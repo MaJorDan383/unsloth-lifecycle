@@ -467,16 +467,41 @@ try:
     cfg_path = Path(_gcp())
     cfg_before = (cfg_path.stat().st_mtime_ns, cfg_path.stat().st_size)
 
-    wrote = api.settings_write({"unload_on_switch": False})
-    check("settings write succeeds", wrote.get("ok") is True)
+    # unload_on_switch is a FIXED behavior: it is NOT writable via the chip, so
+    # writing it must be rejected (400), not silently flipped.
+    def _status_of(resp):
+        # JSONResponse vs dict: tolerate both.
+        if hasattr(resp, "status_code"):
+            try:
+                body = json.loads(resp.body.decode())
+            except Exception:
+                body = resp.body if isinstance(resp.body, str) else str(resp.body)
+            return resp.status_code, body
+        if isinstance(resp, dict):
+            return 200, resp
+        return None, resp
+
+    _code, _body = _status_of(api.settings_write({"unload_on_switch": False}))
+    check("unload_on_switch is NOT writable via the chip",
+          _code == 400
+          and (isinstance(_body, dict) and _body.get("error") == "nothing to set"),
+          f"code={_code} body={_body}")
+    # The chip can still toggle autostart (a genuine user-facing setting).
+    wrote = api.settings_write({"autostart": False})
+    check("settings write succeeds for autostart", wrote.get("ok") is True
+          and wrote.get("autostart") is False, str(wrote))
     check("settings write creates the override file", OVERRIDE.exists())
     check("settings write does NOT touch config.yaml",
           (cfg_path.stat().st_mtime_ns, cfg_path.stat().st_size) == cfg_before)
-    check("agent reads the override over the config",
-          ul._settings()["unload_on_switch"] is False)
+    check("agent reads the autostart override over the config",
+          ul._settings()["autostart"] is False)
+    # unloading stays on and is not settable
+    check("unload_on_switch stays True in agent settings",
+          ul._settings()["unload_on_switch"] is True)
 
-    api.settings_write({"unload_on_switch": True})
-    check("override flip is picked up", ul._settings()["unload_on_switch"] is True)
+    _w2 = api.settings_write({"autostart": True})
+    check("override flip is picked up for autostart",
+          ul._settings()["autostart"] is True)
     check("unknown keys are rejected", getattr(api.settings_write({"nope": 1}), "status_code", None) == 400)
 
     # diagnostics travel agent -> dashboard through the runtime file
