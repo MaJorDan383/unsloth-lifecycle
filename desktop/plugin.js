@@ -12,7 +12,7 @@
  *      Unload button instead (same spot, same
  *      row) and frees VRAM now. Spinner on the working row, plus a phase line while a
  *      start, download or load runs. There is no other Load/Unload control in the menu.
- *   2. the auto-unload toggle ("Unload when a turn uses another provider").
+ *   2. auto-unload on provider switch is a fixed behavior (not a chip toggle).
  *
  * Why the chip exists next to the Python half: the agent half starts Studio when a turn
  * needs it and unloads after the user moves away. Those are "after the fact" — this chip
