@@ -17,10 +17,12 @@ import os
 import socket
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 #: Studio's own default API port; only used when the base URL names none.
 DEFAULT_PORT = 8888
+_DESKTOP_APP_EXE = "unsloth-studio.exe"
 
 # Duplicate-instance prevention: only one process should spawn Studio at a time.
 # Hermes runs in one process; two threads (warm / chip-load / prompt) could all
